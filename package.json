@@ -1,0 +1,27 @@
+{
+  "name": "runless",
+  "version": "0.1.0",
+  "description": "Runs only the checks your change needs. Local, for any stack, made for coding agents.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "runless": "dist/cli.js"
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "bun build src/cli.ts --target=node --outfile=dist/cli.js",
+    "check": "tsc --noEmit",
+    "test": "bun test --parallel",
+    "prepublishOnly": "bun run check && bun run test && bun run build"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "^24.0.0",
+    "jest": "^30.5.2",
+    "typescript": "^5.9.0",
+    "yaml": "^2.8.0"
+  }
+}

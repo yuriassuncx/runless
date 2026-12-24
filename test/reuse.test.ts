@@ -1,0 +1,68 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { check, cli, commit, git, linkModules, made, plan, root, useRepo, write } from "./repo.ts";
+
+useRepo();
+
+test("a green result is reused, and any change to the inputs ends it", () => {
+  write("src/a.js", "module.exports = 2;");
+  const first = check();
+  expect(first.code).toBe(0);
+  expect(first.tasks.test).toMatchObject({ status: "passed", ran: 2, total: 5 });
+  expect(check().tasks.test.status).toBe("skipped");
+  commit(); // same content
+  expect(plan().test.action).toBe("skip");
+  write("src/b.js", 'module.exports = "again";');
+  expect(plan().test.tests).toEqual(["src/b.test.js", "src/reader.test.js"]); // only since the last green
+});
+
+test("a failure is reported, never reused, and runs again until it passes", () => {
+  write("src/a.js", "module.exports = 0;");
+  write("docs/a.md", "bad");
+  const first = check();
+  expect(first.code).toBe(1);
+  expect(first.tasks.words.status).toBe("failed");
+  expect(first.tasks.test.failures).toHaveLength(1);
+  expect(first.tasks.test.failures[0]).toMatchObject({ test: "a", file: "src/a.test.js" });
+  expect(check().code).toBe(1);
+  write("src/b.js", 'module.exports = "other";');
+  expect(plan().test.tests).toContain("src/a.test.js");
+  write("src/a.js", "module.exports = 1;");
+  write("docs/a.md", "fine");
+  expect(check().code).toBe(0);
+});
+
+test("--all does not trust the base or a partial result, and accepts a full one", () => {
+  write("src/a.js", "module.exports = 2;");
+  check();
+  expect(plan("--all").test.action).toBe("full");
+  expect(check("--all").tasks.test.ran).toBe(5);
+  expect(plan("--all").test.action).toBe("skip");
+});
+
+test("worktrees share results", () => {
+  write("src/a.js", "module.exports = 2;");
+  commit();
+  check("--all");
+  const other = mkdtempSync(join(tmpdir(), "runless-test-"));
+  made.push(other);
+  git(root, "worktree", "add", "-q", "--detach", other, "HEAD");
+  linkModules(other);
+  expect(cli(["plan", "--all"], other).tasks.test.action).toBe("skip");
+});
+
+test("an ignored .env is part of the result", () => {
+  write("src/a.js", "module.exports = 2;");
+  check("--all");
+  write(".env", "A=1");
+  expect(plan("--all").test.action).toBe("full");
+});
+
+test("files edited during the run are not recorded as passed", () => {
+  write("runless.yml", "tasks:\n  t:\n    run: node edit.js\n");
+  write("edit.js", 'require("fs").writeFileSync("src/a.js", String(Math.random()))');
+  expect(check().tasks.t.status).toBe("passed");
+  expect(plan().t.action).toBe("full");
+});
