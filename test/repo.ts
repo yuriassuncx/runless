@@ -1,10 +1,9 @@
-import { afterAll, beforeEach, setDefaultTimeout } from "bun:test";
+import { afterAll, beforeEach } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-setDefaultTimeout(60_000);
 export const CLI = resolve(import.meta.dir, "../src/cli.ts");
 export const made: string[] = [];
 export let root: string;

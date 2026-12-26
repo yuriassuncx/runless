@@ -1,8 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check, cli, commit, git, linkModules, made, plan, root, useRepo, write } from "./repo.ts";
+
+// Bun resets this after each file.
+setDefaultTimeout(60_000);
 
 useRepo();
 
