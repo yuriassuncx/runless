@@ -130,7 +130,7 @@ async function selectJs({ root, task, to, lastFailed }: SelectInput, changes: Ch
     changed: changed.filter((f) => !f.endsWith(".snap")),
     readers: grep(READS_FILES),
   });
-  if (setup) return { total: all.length, reason: "the change is part of the test setup" };
+  if (setup) return { total: all.length, reason: "the change is part of the test setup, or of what it imports" };
 
   const always = matcher(task.always);
   const isTest = new Set(all);
@@ -151,25 +151,37 @@ interface GoPackage {
   XTestGoFiles?: string[];
 }
 
+// Without a field list, go also works out if each package is up to date, which takes seconds.
+const GO_FIELDS = "-json=ImportPath,Dir,Deps,TestImports,XTestImports,TestGoFiles,XTestGoFiles";
+
 async function selectGo({ root, task, to, lastFailed }: SelectInput, changes: Change[]): Promise<Selection> {
   const cwd = join(root, task.cwd);
   const tags = task.args.flatMap((arg, i) => (/^--?tags=/.test(arg) ? [arg] : /^--?tags$/.test(arg) ? [arg, task.args[i + 1]!] : []));
   const list = async (paths: string[]) =>
     // `go list -json` prints objects one after the other
-    JSON.parse(`[${(await run(cwd, "go", ["list", ...tags, "-json", ...paths])).replace(/^\}\r?\n\{/gm, "},{")}]`) as GoPackage[];
+    JSON.parse(`[${(await run(cwd, "go", ["list", ...tags, GO_FIELDS, ...paths])).replace(/^\}\r?\n\{/gm, "},{")}]`) as GoPackage[];
   const packages = await list(["./..."]);
   const wanted = task.paths.length ? new Set((await list(task.paths)).map((p) => p.ImportPath)) : undefined;
   const tested = packages.filter((p) => (p.TestGoFiles?.length || p.XTestGoFiles?.length) && (!wanted || wanted.has(p.ImportPath)));
   const dirs = new Map(packages.map((p) => [slash(relative(root, p.Dir)) || ".", p.ImportPath]));
   const changed = new Set<string>();
+  const loose = new Set<string>();
   for (const { path } of changes) {
     // testdata and embedded files belong to the nearest package above them
     let dir = posix.dirname(path);
     while (!dirs.has(dir) && dir !== ".") dir = posix.dirname(dir);
     const owner = dirs.get(dir);
     if (owner && (dir !== "." || !path.includes("/") || !path.endsWith(".go"))) changed.add(owner);
-    else if (!DOC.test(path)) return { total: tested.length, reason: `${path} is in no known package; add it to "ignore" if no test uses it` };
+    else if (path.endsWith(".go")) return { total: tested.length, reason: `${path} is in no known package` };
+    else for (const part of path.split("/")) loose.add(literal(part));
   }
+  // A file outside every package, such as a migration: take the packages that name it or one of its folders.
+  if (tooLong([...loose])) return { total: tested.length, reason: "too many files changed" };
+  if (loose.size)
+    for (const file of grepTree(root, to, `["/\`](${[...loose].join("|")})["/\`]`, task.cwd, [".go"])) {
+      const owner = dirs.get(posix.dirname(file));
+      if (owner) changed.add(owner);
+    }
   const deps = new Map(packages.map((p) => [p.ImportPath, p.Deps ?? []]));
   const outside = new Set(grepTree(root, to, "\"\\.\\./|\"\\.\\.\"|os/exec", task.cwd, ["_test.go"]).map((f) => dirs.get(posix.dirname(f))));
   const chosen = tested.filter((p) => {

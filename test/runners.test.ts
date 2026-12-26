@@ -50,7 +50,17 @@ describe.each(["vitest", "bun"])("%s", (runner) => {
   test.each(["src/early.ts", "src/global.ts", "setup/g.ts"])("%s belongs to the setup: the whole suite runs", (file) => {
     setup();
     write(file, "export const x = 1;\nexport default () => {};");
-    expect(plan().test).toMatchObject({ action: "full", reason: "the change is part of the test setup" });
+    expect(plan().test).toMatchObject({ action: "full", reason: "the change is part of the test setup, or of what it imports" });
+  });
+
+  test("setupImports: false leaves out what the setup imports, but not the setup itself", () => {
+    setup();
+    write("runless.yml", `tasks:\n  test:\n    runner: ${runner}\n    setupImports: false\n`);
+    main();
+    write("src/early.ts", "export const x = 1;");
+    expect(plan().test.tests).toEqual(["src/[id]/c.test.ts"]);
+    write("setup/s.ts", "export {};");
+    expect(plan().test.action).toBe("full");
   });
 
   test("a test file that breaks while it loads is reported and runs again", () => {
@@ -74,12 +84,14 @@ describe.each(["vitest", "bun"])("%s", (runner) => {
   });
 });
 
-test("go: failures carry the package, and a file outside every package runs all of them", () => {
+test("go: failures carry the package, and a file outside every package selects the ones that name it", () => {
   write("go.mod", "module ex\n\ngo 1.22\n");
   write("one/one.go", "package one\n\nfunc F() int { return 1 }\n");
   write("one/one_test.go", 'package one\n\nimport "testing"\n\nfunc TestF(t *testing.T) {\n\tif F() != 1 {\n\t\tt.Fatal("not one")\n\t}\n}\n');
+  write("two/two.go", 'package two\n\nconst Dir = "db/migrations"\n');
   write("two/two_test.go", 'package two\n\nimport "testing"\n\nfunc TestG(t *testing.T) {}\n');
   write("migrations/1.sql", "select 1");
+  write("Dockerfile", "FROM x");
   write("runless.yml", "tasks:\n  go:\n    runner: go\n");
   main();
   write("one/one.go", "package one\n\nfunc F() int { return 2 }\n");
@@ -89,6 +101,9 @@ test("go: failures carry the package, and a file outside every package runs all 
   expect(tasks.go.failures).toHaveLength(1);
   expect(tasks.go.failures[0]).toMatchObject({ test: "TestF", file: "ex/one" });
   expect(tasks.go.failures[0].message).toContain("not one");
+  write("one/one.go", "package one\n\nfunc F() int { return 1 }\n");
+  write("Dockerfile", "FROM y");
+  expect(plan().go.tests).toEqual(["ex/one"]); // only because it failed last
   write("migrations/1.sql", "select 2");
-  expect(plan().go.action).toBe("full");
+  expect(plan().go.tests).toEqual(["ex/one", "ex/two"]);
 });

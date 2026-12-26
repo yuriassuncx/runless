@@ -18,6 +18,7 @@ export interface Task {
   contains?: string; // extended regex: a changed input counts only if its text matches, before or after
   outputs?: string[]; // ignored files or folders it writes, all of them; the result is then valid only in this worktree
   full: string[]; // globs that force every test of a runner task
+  setupImports: boolean; // false: a change in what the setup files import does not force every test
   always: string[]; // test globs a runner task never skips
   env: string[];
   cache: boolean;
@@ -39,7 +40,7 @@ const strings = (value: unknown, where: string): string[] => {
   return list;
 };
 
-const TASK_KEYS = new Set(["run", "runner", "args", "paths", "cwd", "needs", "inputs", "contains", "outputs", "full", "always", "env", "cache"]);
+const TASK_KEYS = new Set(["run", "runner", "args", "paths", "cwd", "needs", "inputs", "contains", "outputs", "full", "setupImports", "always", "env", "cache"]);
 
 export function parseConfig(text: string): Config {
   const raw = parse(text) as Record<string, any> | null;
@@ -54,6 +55,7 @@ export function parseConfig(text: string): Config {
     if (t.run && t.runner) throw new Error(`${at} has both "run" and "runner"; keep one`);
     if (t.runner && !RUNNERS.includes(t.runner)) throw new Error(`${at}.runner must be one of ${RUNNERS.join(", ")}`);
     if (t.cache !== undefined && typeof t.cache !== "boolean") throw new Error(`${at}.cache must be true or false`);
+    if (t.setupImports !== undefined && typeof t.setupImports !== "boolean") throw new Error(`${at}.setupImports must be true or false`);
     const args = strings(t.args, `${at}.args`);
     if (args.some((arg, i) => !arg.startsWith("-") && !args[i - 1]?.startsWith("-"))) throw new Error(`${at}.args takes flags only; put files and folders in "paths"`);
     const inputs = strings(t.inputs, `${at}.inputs`);
@@ -69,6 +71,7 @@ export function parseConfig(text: string): Config {
       contains: t.contains === undefined ? undefined : String(t.contains),
       outputs: t.outputs === undefined ? undefined : strings(t.outputs, `${at}.outputs`),
       full: strings(t.full, `${at}.full`),
+      setupImports: t.setupImports ?? true,
       always: strings(t.always, `${at}.always`),
       env: strings(t.env, `${at}.env`),
       cache: t.cache ?? true,

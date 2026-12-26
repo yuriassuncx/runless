@@ -55,6 +55,7 @@ async function jest({ cwd, task, changed, readers }: Question): Promise<Lookup> 
     const files = configFiles(configs).map((f) => slash(relative(cwd, f)));
     if (!files.length || !changed.length) return false;
     if (files.some((f) => changed.includes(f))) return true;
+    if (!task.setupImports) return false;
     const absolute = files.map((f) => slash(resolve(cwd, f)));
     const match = configs.some((c: any) => c.testRegex?.length)
       ? absolute.flatMap((f) => ["--testRegex", f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll("/", "[\\\\/]")])
@@ -80,7 +81,7 @@ function configFiles(configs: unknown): string[] {
 // These run inside the project, with its own Vitest or Bun. They read the question from stdin.
 const MARK = "\n@runless ";
 const ask = async (command: string, args: string[], { cwd, task, ...question }: Question): Promise<Lookup> => {
-  const out = await run(cwd, command, args, JSON.stringify({ ...question, args: task.args, paths: task.paths }));
+  const out = await run(cwd, command, args, JSON.stringify({ ...question, args: task.args, paths: task.paths, setupImports: task.setupImports }));
   const at = out.lastIndexOf(MARK);
   if (at < 0) throw new Error("the test runner gave no answer");
   return JSON.parse(out.slice(at + MARK.length));
@@ -101,6 +102,8 @@ const tests = async (v, filter) => [...new Set((await v.getRelevantTestSpecifica
 const relatedTo = async (files, more) => {
   if (!files.length) return [];
   const v = await open(files, more);
+  // Vitest counts what a setup file imports as an import of every test.
+  if (!q.setupImports) for (const p of v.projects) p.config.setupFiles = [];
   const found = await tests(v);
   await v.close();
   return found;
@@ -108,9 +111,12 @@ const relatedTo = async (files, more) => {
 const v = await createVitest("test", { ...options, watch: false, run: true });
 const all = await tests(v, q.paths);
 // Vitest relates setupFiles on its own, but not globalSetup: ask with those files in the place of the tests.
-const global = [v.config, ...v.projects.map((p) => p.config)].flatMap((c) => c.globalSetup ?? []).map((f) => resolve(f));
+const configs = [v.config, ...v.projects.map((p) => p.config)];
+const named = (key) => [...new Set(configs.flatMap((c) => c[key] ?? []).map((f) => resolve(f)))];
+const global = named("globalSetup");
+const before = [...global, ...named("setupFiles")];
 await v.close();
-const setup = global.some((f) => q.changed.includes(local(f))) || (global.length > 0 && (await relatedTo(q.changed, { include: global.map(local) })).length > 0);
+const setup = before.some((f) => q.changed.includes(local(f))) || (q.setupImports && global.length > 0 && (await relatedTo(q.changed, { include: global.map(local) })).length > 0);
 answer({ all, reached: await relatedTo(q.changed), reading: await relatedTo(q.readers), setup });
 `;
 
@@ -156,7 +162,7 @@ const reach = (from) => {
 };
 const reached = reach(q.changed);
 const reading = reach(q.readers);
-answer({ all, reached: all.filter((f) => reached.has(f)), reading: all.filter((f) => reading.has(f)), setup: preload.some((f) => reached.has(f)) });
+answer({ all, reached: all.filter((f) => reached.has(f)), reading: all.filter((f) => reading.has(f)), setup: preload.some((f) => (q.setupImports ? reached.has(f) : q.changed.includes(f))) });
 `;
 
 export const LOOKUPS = {

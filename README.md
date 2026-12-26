@@ -52,6 +52,7 @@ tasks:
 | `contains` | A changed input counts only if its text matches this regular expression, before or after the change |
 | `outputs` | The files and folders ignored by git that the task writes, all of them. It then runs only when another task needs them |
 | `full` | A change in these files runs every test |
+| `setupImports: false` | A change in what the test setup imports does not run every test. For a setup that loads the application only when a test asks. List in `full` what it always loads |
 | `always` | Tests that are never skipped |
 | `env` | Environment variables that change the result |
 | `cache: false` | Always runs in full. For tasks that use a network or a database |

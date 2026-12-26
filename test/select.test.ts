@@ -57,7 +57,15 @@ test("what the test setup imports forces the whole suite", () => {
   write("src/a.js", "module.exports = 2;");
   expect(plan().test.action).toBe("partial");
   write("src/shared.js", 'module.exports = "new";');
-  expect(plan().test).toMatchObject({ action: "full", reason: "the change is part of the test setup" });
+  expect(plan().test).toMatchObject({ action: "full", reason: "the change is part of the test setup, or of what it imports" });
+
+  write("runless.yml", "tasks:\n  test:\n    runner: jest\n    setupImports: false\n");
+  commit();
+  git(root, "branch", "-f", "main");
+  write("src/shared.js", "module.exports = 3;");
+  expect(plan().test.action).toBe("partial");
+  write("setup/env.js", "");
+  expect(plan().test.action).toBe("full");
 });
 
 test("folders with brackets, as in file routes", () => {
