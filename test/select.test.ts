@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { git, plan, root, useRepo, write } from "./repo.ts";
+import { check, commit, git, plan, root, useRepo, write } from "./repo.ts";
 
 useRepo();
 
@@ -48,4 +48,24 @@ test.each([
 test("a lockfile change also reaches a task with narrow inputs", () => {
   write("yarn.lock", "x");
   expect(plan().words.action).toBe("full");
+});
+
+test("what the test setup imports forces the whole suite", () => {
+  write("setup/env.js", 'require("../src/shared");');
+  commit();
+  git(root, "branch", "-f", "main");
+  write("src/a.js", "module.exports = 2;");
+  expect(plan().test.action).toBe("partial");
+  write("src/shared.js", 'module.exports = "new";');
+  expect(plan().test).toMatchObject({ action: "full", reason: "the change is part of the test setup" });
+});
+
+test("folders with brackets, as in file routes", () => {
+  write("src/[...slug]/(group)/page.js", "module.exports = 1;");
+  write("src/[...slug]/(group)/page.test.js", 'test("p", () => expect(require("./page")).toBe(1));');
+  commit();
+  git(root, "branch", "-f", "main");
+  write("src/[...slug]/(group)/page.js", "module.exports = 2;");
+  expect(plan().test.tests).toEqual(["src/[...slug]/(group)/page.test.js", "src/reader.test.js"]);
+  expect(check().tasks.test).toMatchObject({ status: "failed", ran: 2 });
 });

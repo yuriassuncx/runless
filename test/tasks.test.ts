@@ -36,7 +36,8 @@ test("generated files: made when a task needs them, and their source reaches the
 
   write("schema/s.js", "process.exit(1)");
   const tasks = plan();
-  expect([tasks.generate.action, tasks.test.action, tasks.use.action]).toEqual(["full", "full", "full"]);
+  expect([tasks.generate.action, tasks.use.action]).toEqual(["full", "full"]);
+  expect(tasks.test.tests).toEqual(["src/a.test.js", "src/reader.test.js"]); // no test reaches gen/out.js
   expect(check().tasks.use.status).toBe("failed");
 });
 
@@ -103,4 +104,28 @@ test("init writes a config that loads, and does not overwrite it", () => {
   expect(Object.keys(plan())).toEqual(["generate", "test", "typecheck"]);
   expect(readFileSync(join(root, "runless.yml"), "utf8")).toContain("runner: jest");
   expect(spawnSync("node", [CLI, "init"], { cwd: root }).status).toBe(2);
+});
+
+test("tests that import a generated file are picked after the generator runs", () => {
+  write("runless.yml", GENERATED.replace("gen/out.js]", "gen]"));
+  write("gen.js", 'require("fs").mkdirSync("gen",{recursive:true});require("fs").copyFileSync("schema/s.js","gen/out.js")');
+  write("schema/s.js", "module.exports = 1;");
+  write("src/user.test.js", 'test("u", () => expect(require("../gen/out")).toBe(1));');
+  commit();
+  git(root, "branch", "-f", "main");
+  write("schema/s.js", "module.exports = 2;");
+  expect(plan().test).toMatchObject({ action: "partial", reason: "its tests are picked after generate runs" });
+  const { tasks } = check();
+  expect(tasks.test).toMatchObject({ status: "failed", ran: 2, total: 6 });
+  expect(tasks.test.failures[0].file).toBe("src/user.test.js");
+
+  write("schema/s.js", "module.exports = 1;//");
+  expect(check().code).toBe(0);
+  write("schema/other.js", "a source that does not change the output");
+  expect(check().tasks.test.ran).toBe(1); // only the one that reads files
+});
+
+test("args takes flags only", () => {
+  write("runless.yml", "tasks:\n  t:\n    runner: jest\n    args: [src]\n");
+  expect(() => plan()).toThrow('put files and folders in "paths"');
 });

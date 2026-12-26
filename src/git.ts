@@ -111,6 +111,10 @@ export function baseTree(root: string, base?: string): { ref: string; tree: stri
   return undefined;
 }
 
+/** Every file of a tree inside a folder, from that folder. */
+export const treeFiles = (root: string, tree: string, folder: string) =>
+  git(root, ["ls-tree", "-r", "-z", "--name-only", folder === "." ? tree : `${tree}:${folder}`]).split("\0").filter(Boolean);
+
 /** Files of a tree, inside a folder, whose content matches the pattern (extended regex). */
 export const grepTree = (root: string, tree: string, pattern: string, folder: string, extensions: string[]) =>
   grep(root, tree, pattern, extensions.map((ext) => `:(top,glob)${folder === "." ? "" : `${folder}/`}**/*${ext}`));

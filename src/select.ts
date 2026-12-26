@@ -1,11 +1,10 @@
-import { execFile } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
-import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
-import { promisify } from "node:util";
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, posix, relative } from "node:path";
 import type { Task } from "./config.ts";
-import { type Change, diff, grepFiles, grepTree } from "./git.ts";
+import { type Change, diff, grepFiles, grepTree, treeFiles } from "./git.ts";
 import { matcher } from "./glob.ts";
+import { LOOKUPS, run, slash, tooLong } from "./runners.ts";
 
 export interface Selection {
   /** undefined: the whole suite. Otherwise test files (Go: packages), from the task's cwd. */
@@ -45,30 +44,18 @@ export function changesOf(root: string, task: Task, from: string, to: string): C
   return [...own, ...generated.flatMap((list) => list!).filter((c) => !seen.has(c.path) && seen.add(c.path))];
 }
 
-/** Code that reads files or starts processes: what it depends on is not in its imports. */
-const READS_FILES =
-  "['\"](node:)?(fs|fs/promises|child_process)['\"]|import\\.meta\\.glob|require\\.context|Bun\\.(file|spawn|Glob)|from ['\"](globby|fast-glob|glob|execa)['\"]";
+/** Code that reads files, starts processes or computes an import: what it depends on is not in its imports. */
+const READS_FILES = [
+  "['\"](node:)?(fs|fs/promises|child_process|worker_threads)['\"]",
+  "import\\.meta\\.glob|require\\.context|new (Shared)?Worker\\(|Bun\\.(file|spawn|Glob|\\$)",
+  "from ['\"](bun|globby|fast-glob|tinyglobby|glob|execa|fs-extra)['\"]",
+  "(import|require)\\([[:space:]]*[^'\"/[:space:])]",
+].join("|");
 const CODE = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"];
-
 const CODE_FILE = /\.[cm]?[jt]sx?$/;
-const TEST_FILE = /\.(test|spec)\.[cm]?[jt]sx?$/;
+const TEST_FILE = /[._](test|spec)\.[cm]?[jt]sx?$/;
 const DOC = /\.(md|txt)$/;
 const literal = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-const slash = (path: string) => path.split(sep).join("/");
-/** Windows refuses a longer command line. */
-const MAX_ARGS = 24_000;
-export const tooLong = (args: string[]) => args.reduce((n, a) => n + a.length + 3, 0) > MAX_ARGS;
-
-/** The bin script of a package, found from cwd as Node does, to start it without a shell. */
-export function binOf(cwd: string, name: string): string {
-  const file = createRequire(join(cwd, "noop.js")).resolve(`${name}/package.json`);
-  const bin = JSON.parse(readFileSync(file, "utf8")).bin;
-  return join(dirname(file), typeof bin === "string" ? bin : bin[name]);
-}
-
-const run = async (cwd: string, command: string, args: string[]) =>
-  (await promisify(execFile)(command, args, { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 })).stdout;
 
 export interface SelectInput {
   root: string;
@@ -76,6 +63,7 @@ export interface SelectInput {
   from: string; // tree
   to: string; // tree
   lastFailed: string[]; // test files, from the task's cwd
+  generated?: string; // what generatedHash gave for the "from" tree, when known
 }
 
 /** Which tests of a runner task a change needs. Any doubt gives the whole suite. */
@@ -83,24 +71,43 @@ export async function select(input: SelectInput): Promise<Selection> {
   const { root, task, from, to } = input;
   const forced = diff(root, from, to, [...fullGlobs(task), ...task.full]);
   if (forced?.length) return { total: 0, reason: `${forced[0]!.path} can affect every test` };
-  for (const g of task.generators) {
-    const source = changesOf(root, g, from, to)?.[0];
-    if (source) return { total: 0, reason: `${source.path} changes the files that ${g.name} writes` };
-  }
-  const changes = diff(root, from, to, task.inputs) ?? [];
   try {
+    const changes = [...(diff(root, from, to, task.inputs) ?? [])];
+    // git does not see the generated files. When a source of theirs changed, all of them count as changed,
+    // unless they came out the same.
+    const same = input.generated !== undefined && input.generated === generatedHash(root, task);
+    for (const g of same ? [] : task.generators) if (changesOf(root, g, from, to)?.length) changes.push(...g.outputs!.flatMap((o) => filesIn(root, o)));
     return await (task.runner === "go" ? selectGo(input, changes) : selectJs(input, changes));
   } catch (error) {
     return { total: 0, reason: `could not select tests: ${firstLine(error)}` };
   }
 }
 
-const firstLine = (error: unknown) => String((error as Error).message ?? error).split("\n")[0]!;
+const firstLine = (error: unknown) => {
+  const { stderr, message } = error as { stderr?: string; message?: string };
+  return (stderr?.trim() || message || String(error)).split("\n")[0]!;
+};
+
+const filesIn = (root: string, path: string): Change[] =>
+  statSync(join(root, path)).isDirectory()
+    ? readdirSync(join(root, path), { recursive: true, withFileTypes: true })
+        .filter((f) => f.isFile())
+        .map((f) => ({ path: slash(relative(root, join(f.parentPath, f.name))), deleted: false }))
+    : [{ path, deleted: false }];
+
+/** The content of the generated files that a task uses, as they are on disk. */
+export function generatedHash(root: string, task: Task): string | undefined {
+  const outputs = task.generators.flatMap((g) => g.outputs!);
+  if (!outputs.length || !outputs.every((o) => existsSync(join(root, o)))) return undefined;
+  const hash = createHash("sha256");
+  for (const { path } of outputs.flatMap((o) => filesIn(root, o)).sort((a, b) => (a.path < b.path ? -1 : 1)))
+    hash.update(`${path}\0`).update(createHash("sha256").update(readFileSync(join(root, path))).digest());
+  return hash.digest("hex");
+}
 
 async function selectJs({ root, task, to, lastFailed }: SelectInput, changes: Change[]): Promise<Selection> {
-  if (task.runner !== "jest") return { total: 0, reason: `runless cannot select ${task.runner} tests yet` };
   const cwd = join(root, task.cwd);
-  const local = (file: string) => slash(relative(cwd, file));
+  const local = (path: string) => (task.cwd === "." ? path : path.slice(task.cwd.length + 1));
   const code = changes.filter((c) => !DOC.test(c.path));
 
   const outside = code.find((c) => task.cwd !== "." && !c.path.startsWith(`${task.cwd}/`));
@@ -109,51 +116,29 @@ async function selectJs({ root, task, to, lastFailed }: SelectInput, changes: Ch
   const gone = code.find((c) => c.deleted && !TEST_FILE.test(c.path));
   if (gone) return { total: 0, reason: `${gone.path} was deleted` };
 
-  const files = code.filter((c) => !c.deleted).map((c) => join(root, c.path));
-  const grep = (pattern: string) => grepTree(root, to, pattern, task.cwd, CODE).map((f) => join(root, f));
+  const files = code.filter((c) => !c.deleted).map((c) => local(c.path));
+  const grep = (pattern: string) => grepTree(root, to, pattern, task.cwd, CODE).map(local);
   // Styles, fixtures and snapshots are in no import graph: take the code that names them instead.
-  const names = files.filter((f) => !CODE_FILE.test(f)).map((f) => literal(basename(f, ".snap")));
-  if (tooLong([...files, ...names])) return { total: 0, reason: "too many files changed" };
-  const snapshots = files.filter((f) => f.endsWith(".snap")).map((f) => join(dirname(f), "..", basename(f, ".snap")));
-  const sources = files.filter((f) => CODE_FILE.test(f) || f.endsWith(".json"));
-  const inGraph = [...new Set([...sources, ...snapshots, ...(names.length ? grep(names.join("|")) : [])])];
-  const readers = grep(READS_FILES);
-  if (tooLong(inGraph) || tooLong(readers)) return { total: 0, reason: "too many files to look up" };
-
-  const related = async (list: string[]) => (list.length ? jestList(cwd, ["--findRelatedTests", ...list]) : []);
-  const [all, setup, reached, reading] = await Promise.all([jestList(cwd, []), jestSetup(cwd), related(inGraph), related(readers)]);
-
-  const isTest = new Set(all);
-  const setupDirs = new Set(setup.map((f) => dirname(f)));
-  const touched = files.find((f) => setup.includes(f) || (setupDirs.has(dirname(f)) && !isTest.has(local(f))));
-  if (touched) return { total: all.length, reason: `${slash(relative(root, touched))} is part of the test setup` };
+  const names = [...new Set(files.filter((f) => !CODE_FILE.test(f)).map((f) => literal(posix.basename(f, ".snap"))))];
+  if (tooLong(names)) return { total: 0, reason: "too many files changed" };
+  const snapshots = files.filter((f) => f.endsWith(".snap")).map((f) => posix.join(posix.dirname(f), "..", posix.basename(f, ".snap")));
+  const changed = [...new Set([...files, ...snapshots, ...(names.length ? grep(names.join("|")) : [])])];
+  const { all, reached, reading, setup } = await LOOKUPS[task.runner as keyof typeof LOOKUPS]({
+    cwd,
+    task,
+    tracked: treeFiles(root, to, task.cwd),
+    changed: changed.filter((f) => !f.endsWith(".snap")),
+    readers: grep(READS_FILES),
+  });
+  if (setup) return { total: all.length, reason: "the change is part of the test setup" };
 
   const always = matcher(task.always);
+  const isTest = new Set(all);
   const declared = task.always.length ? all.filter((t) => always(posix.join(task.cwd, t))) : [];
-  const chosen = [...new Set([...reached, ...reading, ...declared, ...lastFailed.filter((t) => isTest.has(t))])].sort();
+  const chosen = [...new Set([...reached, ...reading, ...declared, ...lastFailed])].filter((t) => isTest.has(t)).sort();
   if (tooLong(chosen)) return { total: all.length, reason: "too many tests affected" };
-  return {
-    tests: chosen,
-    total: all.length,
-    reason: `${reached.length} reached by the change, ${chosen.length - reached.length} that read files or always run`,
-  };
-}
-
-/** Test files, from cwd. */
-const jestList = async (cwd: string, args: string[]) =>
-  (JSON.parse(await run(cwd, process.execPath, [binOf(cwd, "jest"), "--listTests", "--json", ...args])) as string[]).map((f) => slash(relative(cwd, f)));
-
-/** Every file the config names (setup, transforms, stubs, environment), outside node_modules. */
-async function jestSetup(cwd: string): Promise<string[]> {
-  const { configs } = JSON.parse(await run(cwd, process.execPath, [binOf(cwd, "jest"), "--showConfig"]));
-  const found = new Set<string>();
-  const walk = (value: unknown) => {
-    if (typeof value === "string") {
-      if (isAbsolute(value) && !value.includes("node_modules") && existsSync(value) && statSync(value).isFile()) found.add(resolve(value));
-    } else if (value && typeof value === "object") Object.values(value).forEach(walk);
-  };
-  walk(configs);
-  return [...found];
+  const direct = new Set(reached.filter((t) => isTest.has(t))).size;
+  return { tests: chosen, total: all.length, reason: `${direct} reached by the change, ${chosen.length - direct} that read files or always run` };
 }
 
 interface GoPackage {
@@ -168,23 +153,25 @@ interface GoPackage {
 
 async function selectGo({ root, task, to, lastFailed }: SelectInput, changes: Change[]): Promise<Selection> {
   const cwd = join(root, task.cwd);
-  // `go list -json` prints objects one after the other
-  const packages = JSON.parse(`[${(await run(cwd, "go", ["list", "-json", "./..."])).replace(/^\}\r?\n\{/gm, "},{")}]`) as GoPackage[];
-  const tested = packages.filter((p) => p.TestGoFiles?.length || p.XTestGoFiles?.length);
-  const dirs = new Map(packages.map((p) => [slash(relative(root, p.Dir)), p.ImportPath]));
+  const tags = task.args.flatMap((arg, i) => (/^--?tags=/.test(arg) ? [arg] : /^--?tags$/.test(arg) ? [arg, task.args[i + 1]!] : []));
+  const list = async (paths: string[]) =>
+    // `go list -json` prints objects one after the other
+    JSON.parse(`[${(await run(cwd, "go", ["list", ...tags, "-json", ...paths])).replace(/^\}\r?\n\{/gm, "},{")}]`) as GoPackage[];
+  const packages = await list(["./..."]);
+  const wanted = task.paths.length ? new Set((await list(task.paths)).map((p) => p.ImportPath)) : undefined;
+  const tested = packages.filter((p) => (p.TestGoFiles?.length || p.XTestGoFiles?.length) && (!wanted || wanted.has(p.ImportPath)));
+  const dirs = new Map(packages.map((p) => [slash(relative(root, p.Dir)) || ".", p.ImportPath]));
   const changed = new Set<string>();
   for (const { path } of changes) {
     // testdata and embedded files belong to the nearest package above them
     let dir = posix.dirname(path);
-    while (!dirs.has(dir === "." ? "" : dir) && dir !== ".") dir = posix.dirname(dir);
-    const owner = dirs.get(dir === "." ? "" : dir);
-    if (owner) changed.add(owner);
-    else if (path.endsWith(".go")) return { total: tested.length, reason: `${path} is in no known package` };
+    while (!dirs.has(dir) && dir !== ".") dir = posix.dirname(dir);
+    const owner = dirs.get(dir);
+    if (owner && (dir !== "." || !path.includes("/") || !path.endsWith(".go"))) changed.add(owner);
+    else if (!DOC.test(path)) return { total: tested.length, reason: `${path} is in no known package; add it to "ignore" if no test uses it` };
   }
   const deps = new Map(packages.map((p) => [p.ImportPath, p.Deps ?? []]));
-  const outside = new Set(
-    grepTree(root, to, "\"\\.\\./|os/exec", task.cwd, ["_test.go"]).map((f) => dirs.get(posix.dirname(f))),
-  );
+  const outside = new Set(grepTree(root, to, "\"\\.\\./|\"\\.\\.\"|os/exec", task.cwd, ["_test.go"]).map((f) => dirs.get(posix.dirname(f))));
   const chosen = tested.filter((p) => {
     const direct = [p.ImportPath, ...(p.Deps ?? []), ...(p.TestImports ?? []), ...(p.XTestImports ?? [])];
     return (

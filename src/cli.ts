@@ -49,7 +49,7 @@ async function main(): Promise<number> {
     return 0;
   }
   const config = loadConfig(root, path);
-  const options = { base: values.base, all: values.all, only };
+  const options = { base: values.base, all: values.all, only, preview: command === "plan" };
   if (command === "plan") {
     const plan = await makePlan(repo, config, options);
     console.log(values.json ? JSON.stringify(planJson(plan), null, 2) : planText(plan));
@@ -82,7 +82,7 @@ const planJson = (plan: Plan) => ({
 const planText = (plan: Plan) =>
   plan.steps
     .map((s) => {
-      const count = s.action === "partial" ? ` ${s.selection!.tests!.length}/${s.selection!.total}` : "";
+      const count = s.selection?.tests && s.action === "partial" ? ` ${s.selection!.tests!.length}/${s.selection!.total}` : "";
       return `${s.action.padEnd(8)}${s.task.name}${count}: ${s.reason}`;
     })
     .join("\n");

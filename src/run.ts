@@ -5,12 +5,13 @@ import { availableParallelism, tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { type Config, order, type Task } from "./config.ts";
 import { baseTree, loadDiffs, type Repo, snapshot } from "./git.ts";
-import { binOf, changesOf, type Selection, select } from "./select.ts";
+import { binOf } from "./runners.ts";
+import { changesOf, generatedHash, type Selection, select } from "./select.ts";
 
 /** full: every test ran for this tree or its ancestors. assumed: some were skipped because the base is trusted. */
 type Proof = "full" | "assumed";
 interface State {
-  green: { tree: string; proof: Proof; ms: number }[]; // newest first
+  green: { tree: string; proof: Proof; ms: number; generated?: string }[]; // newest first
   failed: string[];
 }
 
@@ -20,6 +21,8 @@ export interface Step {
   reason: string;
   selection?: Selection;
   proof: Proof;
+  /** The tests depend on files that another task has yet to write. Called after it runs. */
+  later?: () => Promise<Step>;
 }
 export interface Plan {
   repo: Repo;
@@ -31,6 +34,8 @@ export interface Options {
   base?: string;
   all?: boolean;
   only?: string[];
+  /** Select with the generated files as they are now, because nothing is going to run. */
+  preview?: boolean;
 }
 export interface Failure {
   test?: string;
@@ -52,7 +57,7 @@ const KEEP_GREEN = 20;
 /** What a result depends on besides the files of the repository. */
 function stateFile({ root, state }: Repo, task: Task): string {
   const hash = createHash("sha256");
-  hash.update(JSON.stringify([1, task.run, task.runner, task.args, task.cwd, task.inputs, task.contains, task.generators.map((g) => [g.run, g.cwd, g.inputs, g.contains]), process.version, process.platform, process.arch]));
+  hash.update(JSON.stringify([2, task.run, task.runner, task.args, task.paths, task.cwd, task.inputs, task.contains, task.outputs, task.generators.map((g) => [g.run, g.cwd, g.inputs, g.contains, g.outputs]), process.version, process.platform, process.arch]));
   for (const name of task.env) hash.update(`${name}=${process.env[name] ?? ""}\0`);
   // Ignored by git, so the tree does not show a change in them. The last ones say which packages are installed.
   for (const dir of new Set([root, join(root, task.cwd)]))
@@ -104,7 +109,15 @@ export async function makePlan(repo: Repo, config: Config, options: Options = {}
   const states = tasks.map((task) => readState(stateFile(repo, task)));
   const trees = [...states.flatMap((s) => s.green.map((g) => g.tree)), ...(base ? [base.tree] : [])];
   loadDiffs(root, trees.map((from) => [from, tree]));
-  const steps = await Promise.all(tasks.map((task, i) => planTask(root, task, states[i]!, tree, base, options.all ?? false)));
+  const plans = new Map<string, Promise<Step>>();
+  tasks.forEach((task, i) => {
+    const willRun = async () => {
+      const generators = await Promise.all(task.generators.map((g) => plans.get(g.name)!));
+      return generators.find((g) => g.action !== "skip" && !(options.preview && g.task.outputs!.every((o) => existsSync(join(root, o)))))?.task.name;
+    };
+    plans.set(task.name, planTask(root, task, states[i]!, tree, base, options.all ?? false, willRun));
+  });
+  const steps = await Promise.all(plans.values());
 
   // A task that writes files runs only when a task that reads them does.
   for (const step of [...steps].reverse()) {
@@ -115,7 +128,7 @@ export async function makePlan(repo: Repo, config: Config, options: Options = {}
   return { repo, tree, base: base?.ref, steps };
 }
 
-async function planTask(root: string, task: Task, state: State, tree: string, base: { ref: string; tree: string } | undefined, all: boolean): Promise<Step> {
+async function planTask(root: string, task: Task, state: State, tree: string, base: { ref: string; tree: string } | undefined, all: boolean, generatorToRun: () => Promise<string | undefined>): Promise<Step> {
   if (!task.cache) return { task, action: "full", reason: "cache: false", proof: "full" };
 
   if (task.outputs) {
@@ -128,8 +141,8 @@ async function planTask(root: string, task: Task, state: State, tree: string, ba
 
   const known = state.green.filter((g) => !all || g.proof === "full");
   const references = [
-    ...known.map((g) => ({ tree: g.tree, proof: g.proof, name: "already passed with these files" })),
-    ...(base ? [{ tree: base.tree, proof: "assumed" as Proof, name: `nothing it reads changed since ${base.ref}` }] : []),
+    ...known.map((g) => ({ tree: g.tree, proof: g.proof, generated: g.generated, name: "already passed with these files" })),
+    ...(base ? [{ tree: base.tree, proof: "assumed" as Proof, generated: undefined, name: `nothing it reads changed since ${base.ref}` }] : []),
   ].flatMap((r) => {
     const changes = changesOf(root, task, r.tree, tree);
     return changes ? [{ ...r, changes }] : [];
@@ -141,10 +154,14 @@ async function planTask(root: string, task: Task, state: State, tree: string, ba
   if (all) return { task, action: "full", reason: "--all", proof: "full" };
 
   const nearest = references.reduce((a, b) => (b.changes.length < a.changes.length ? b : a));
-  const selection = await select({ root, task, from: nearest.tree, to: tree, lastFailed: state.failed });
-  if (!selection.tests) return { task, action: "full", reason: selection.reason, selection, proof: "full" };
-  if (!selection.tests.length) return { task, action: "skip", reason: "no test reaches the change", selection, proof: nearest.proof };
-  return { task, action: "partial", reason: selection.reason, selection, proof: nearest.proof };
+  const selected = async (): Promise<Step> => {
+    const selection = await select({ root, task, from: nearest.tree, to: tree, lastFailed: state.failed, generated: nearest.generated });
+    if (!selection.tests) return { task, action: "full", reason: selection.reason, selection, proof: "full" };
+    if (!selection.tests.length) return { task, action: "skip", reason: "no test reaches the change", selection, proof: nearest.proof };
+    return { task, action: "partial", reason: selection.reason, selection, proof: nearest.proof };
+  };
+  const generator = await generatorToRun();
+  return generator ? { task, action: "partial", reason: `its tests are picked after ${generator} runs`, proof: nearest.proof, later: selected } : selected();
 }
 
 const describe = (references: { changes: { path: string }[] }[]) => {
@@ -159,30 +176,27 @@ export async function execute(plan: Plan, config: Config, onStart: (step: Step) 
   const waiting = [...plan.steps];
   const passed: Step[] = [];
 
+  const settle = (step: Step, result: Omit<Result, "task" | "reason"> & { reason?: string }) =>
+    results.set(step.task.name, { task: step.task.name, reason: step.reason, ...result });
+  const start = async (step: Step) => {
+    if (step.later) Object.assign(step, await step.later(), { later: undefined });
+    if (step.action === "skip") return settle(step, { status: "skipped", ms: 0, ran: 0, total: step.selection?.total });
+    onStart(step);
+    const outcome = await runStep(plan.repo.root, step);
+    settle(step, outcome);
+    if (outcome.status === "passed") passed.push(step);
+  };
+
   while (waiting.length || running.size) {
     for (const step of [...waiting]) {
       const needs = step.task.needs.map((n) => results.get(n));
       if (needs.some((r) => !r)) continue;
       const { name } = step.task;
-      const done = (result: Omit<Result, "task" | "reason"> & { reason?: string }) => results.set(name, { task: name, reason: step.reason, ...result });
-      if (step.action === "skip") {
-        waiting.splice(waiting.indexOf(step), 1);
-        done({ status: "skipped", ms: 0, ran: 0, total: step.selection?.total });
-      } else if (needs.some((r) => r!.status === "failed" || r!.status === "blocked")) {
-        waiting.splice(waiting.indexOf(step), 1);
-        done({ status: "blocked", ms: 0, reason: "a task it needs failed" });
-      } else if (running.size < jobs) {
-        waiting.splice(waiting.indexOf(step), 1);
-        onStart(step);
-        running.set(
-          name,
-          runStep(plan.repo.root, step).then((outcome) => {
-            running.delete(name);
-            done(outcome);
-            if (outcome.status === "passed") passed.push(step);
-          }),
-        );
-      }
+      const blocked = step.action !== "skip" && needs.some((r) => r!.status === "failed" || r!.status === "blocked");
+      if (step.action !== "skip" && !blocked && running.size >= jobs) continue;
+      waiting.splice(waiting.indexOf(step), 1);
+      if (blocked) settle(step, { status: "blocked", ms: 0, reason: "a task it needs failed" });
+      else running.set(name, start(step).then(() => void running.delete(name)));
     }
     if (running.size) await Promise.race(running.values());
   }
@@ -197,7 +211,7 @@ export async function execute(plan: Plan, config: Config, onStart: (step: Step) 
       writeState(file, { ...readState(file), failed });
     } else if (stable && step.task.cache && (passed.includes(step) || (step.action === "skip" && step.selection))) {
       const green = readState(file).green.filter((g) => g.tree !== plan.tree);
-      green.unshift({ tree: plan.tree, proof: step.proof, ms: result.ms });
+      green.unshift({ tree: plan.tree, proof: step.proof, ms: result.ms, generated: generatedHash(plan.repo.root, step.task) });
       writeState(file, { green: green.slice(0, step.task.outputs ? 1 : KEEP_GREEN), failed: [] });
     }
   }
@@ -226,12 +240,14 @@ function runStep(root: string, step: Step): Promise<{ status: "passed" | "failed
   const dir = mkdtempSync(join(tmpdir(), "runless-"));
   const report = join(dir, "report.json");
   const tests = selection?.tests ?? [];
+  const only = tests.length ? tests : task.paths;
   let command: [string, string[]] | undefined;
   if (task.runner === "jest")
-    command = [process.execPath, [binOf(cwd, "jest"), "--json", `--outputFile=${report}`, ...task.args, ...(tests.length ? ["--runTestsByPath", ...tests] : [])]];
-  else if (task.runner === "go") command = ["go", ["test", ...task.args, ...(tests.length ? tests : ["./..."])]];
-  else if (task.runner === "vitest") command = [process.execPath, [binOf(cwd, "vitest"), "run", "--reporter=json", `--outputFile=${report}`, ...task.args]];
-  else if (task.runner === "bun") command = ["bun", ["test", ...task.args]];
+    command = [process.execPath, [binOf(cwd, "jest"), "--json", `--outputFile=${report}`, ...task.args, ...(tests.length ? ["--runTestsByPath"] : []), ...only]];
+  else if (task.runner === "go") command = ["go", ["test", ...task.args, ...(only.length ? only : ["./..."])]];
+  else if (task.runner === "vitest") command = [process.execPath, [binOf(cwd, "vitest"), "run", ...task.args, "--reporter=json", `--outputFile=${report}`, ...only]];
+  else if (task.runner === "bun")
+    command = ["bun", ["test", ...task.args, "--reporter=junit", `--reporter-outfile=${report}`, ...(tests.length ? tests.map((t) => `./${t}`) : task.paths)]];
 
   return new Promise((resolve) => {
     const child = command
@@ -244,7 +260,8 @@ function runStep(root: string, step: Step): Promise<{ status: "passed" | "failed
     child.stdout!.on("data", keep);
     child.stderr!.on("data", keep);
     const finish = (ok: boolean) => {
-      const found = readReport(report, cwd);
+      const text = output.replace(ANSI, "");
+      const found = task.runner === "go" ? readGo(text) : task.runner === "bun" ? readJunit(report, text) : readReport(report, cwd);
       rmSync(dir, { recursive: true, force: true });
       const failures = ok ? undefined : found?.failures.length ? found.failures.slice(0, MAX_FAILURES) : [{ message: clip(output, TAIL_LINES, "end") }];
       resolve({ status: ok ? "passed" : "failed", ms: Date.now() - start, ran: found?.files ?? (tests.length || undefined), total: selection?.total || found?.files, failures });
@@ -270,4 +287,44 @@ function readReport(file: string, cwd: string): { files: number; failures: Failu
     for (const a of broken) failures.push({ test: a.fullName, file: path, message: clip((a.failureMessages ?? []).join("\n"), MESSAGE_LINES, "start") });
   }
   return { files: data.testResults?.length ?? 0, failures };
+}
+
+/** Bun's JUnit report. It leaves out a file that breaks while it loads, which only the output shows. */
+export function readJunit(file: string, output: string): { files: number; failures: Failure[] } | undefined {
+  if (!existsSync(file)) return undefined;
+  const decode = (text: string) =>
+    text.replace(/&(?:#(\d+)|(lt|gt|quot|apos|amp));/g, (_, code, name) =>
+      code ? String.fromCodePoint(Number(code)) : { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" }[name as "lt"],
+    );
+  const xml = readFileSync(file, "utf8");
+  const path = (text: string) => decode(text).replaceAll("\\", "/");
+  const failures: Failure[] = [];
+  for (const [, name, source, body] of xml.matchAll(/<testcase name="([^"]*)"[^>]*? file="([^"]*)"[^>]*(?<!\/)>([\s\S]*?)<\/testcase>/g)) {
+    const failure = /<(?:failure|error)[^>]*>([\s\S]*?)<\/(?:failure|error)>|<(?:failure|error)[^>]*?(?: message="([^"]*)")?[^>]*\/>/.exec(body!);
+    if (failure) failures.push({ test: decode(name!), file: path(source!), message: clip(decode(failure[1] ?? failure[2] ?? ""), MESSAGE_LINES, "start") });
+  }
+  for (const [, source, message] of output.matchAll(/^(\S.*\.[cm]?[jt]sx?):\r?\n\s*# Unhandled error[^\n]*\n([\s\S]*?)(?=\n-{10,}\r?\n\r?\n|$(?![\s\S]))/gm))
+    failures.push({ file: path(source!), message: clip(message!, MESSAGE_LINES, "start") });
+  return { files: new Set([...xml.matchAll(/<testsuite [^>]*?file="([^"]*)"/g)].map((m) => m[1])).size, failures };
+}
+
+/** The text of `go test`: each package ends with a line of its own. */
+export function readGo(output: string): { files: number; failures: Failure[] } {
+  const failures: Failure[] = [];
+  let files = 0;
+  let lines: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const end = /^(ok|FAIL|---|\?)\s+(\S+)\s*(\t|\[|$)/.exec(line);
+    if (!end || end[1] === "---") {
+      lines.push(line);
+      continue;
+    }
+    if (end[1] !== "?") files++;
+    if (end[1] === "FAIL") {
+      const names = lines.flatMap((l) => /^--- FAIL: (\S+)/.exec(l)?.[1] ?? []);
+      failures.push({ test: names.join(", ") || undefined, file: end[2], message: clip(lines.join("\n") || line, TAIL_LINES, "end") });
+    }
+    lines = [];
+  }
+  return { files, failures };
 }

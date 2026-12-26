@@ -10,12 +10,13 @@ export interface Task {
   name: string;
   run?: string;
   runner?: RunnerName;
-  args: string[];
+  args: string[]; // flags for the runner
+  paths: string[]; // which tests the runner takes, as its own positional arguments; empty means all
   cwd: string; // from the repository root
   needs: string[];
   inputs: string[]; // globs from the repository root; empty means the whole repository
   contains?: string; // extended regex: a changed input counts only if its text matches, before or after
-  outputs?: string[]; // ignored files it writes; the result is then valid only in this worktree
+  outputs?: string[]; // ignored files or folders it writes, all of them; the result is then valid only in this worktree
   full: string[]; // globs that force every test of a runner task
   always: string[]; // test globs a runner task never skips
   env: string[];
@@ -38,7 +39,7 @@ const strings = (value: unknown, where: string): string[] => {
   return list;
 };
 
-const TASK_KEYS = new Set(["run", "runner", "args", "cwd", "needs", "inputs", "contains", "outputs", "full", "always", "env", "cache"]);
+const TASK_KEYS = new Set(["run", "runner", "args", "paths", "cwd", "needs", "inputs", "contains", "outputs", "full", "always", "env", "cache"]);
 
 export function parseConfig(text: string): Config {
   const raw = parse(text) as Record<string, any> | null;
@@ -53,12 +54,15 @@ export function parseConfig(text: string): Config {
     if (t.run && t.runner) throw new Error(`${at} has both "run" and "runner"; keep one`);
     if (t.runner && !RUNNERS.includes(t.runner)) throw new Error(`${at}.runner must be one of ${RUNNERS.join(", ")}`);
     if (t.cache !== undefined && typeof t.cache !== "boolean") throw new Error(`${at}.cache must be true or false`);
+    const args = strings(t.args, `${at}.args`);
+    if (args.some((arg, i) => !arg.startsWith("-") && !args[i - 1]?.startsWith("-"))) throw new Error(`${at}.args takes flags only; put files and folders in "paths"`);
     const inputs = strings(t.inputs, `${at}.inputs`);
     return {
       name,
       run: t.run,
       runner: t.runner,
-      args: strings(t.args, `${at}.args`),
+      args,
+      paths: strings(t.paths, `${at}.paths`),
       cwd: posix.normalize(String(t.cwd ?? ".")),
       needs: strings(t.needs, `${at}.needs`),
       inputs: ignore.length && !inputs.length ? ["**", ...ignore] : [...inputs, ...(inputs.length ? ignore : [])],
@@ -136,10 +140,11 @@ export function detect(root: string): string {
     const generator = names.find(([name]) => GENERATOR.test(name))?.[0];
     for (const [name, cmd] of names) {
       const runner = /\bvitest\b/.test(cmd) ? "vitest" : /\bjest\b/.test(cmd) ? "jest" : /\bbun test\b/.test(cmd) ? "bun" : undefined;
-      // Only a plain call to the runner: a longer command would lose its other parts.
-      const plain = runner && /^(bun test|jest|vitest( run)?)$/.test(cmd.trim());
+      // Only the runner and the paths of the tests: a longer command would lose its other parts.
+      const plain = runner && /^(?:bun test|jest|vitest(?: run)?)((?: +[\w./@][\w./@-]*)*)$/.exec(cmd.trim());
       lines.push(`  "${prefix}${name}":`);
       lines.push(plain ? `    runner: ${runner}` : `    run: ${JSON.stringify(`${pm} run ${name}`)}`);
+      if (plain?.[1]) lines.push(`    paths: ${JSON.stringify(plain[1].trim().split(/ +/))}`);
       if (dir !== ".") lines.push(`    cwd: ${dir}`, `    # inputs: ["${dir}/**"]  # uncomment if nothing outside it matters`);
       if (name === generator) lines.push("    # outputs: []  # the ignored files it writes, and then also the inputs they come from");
       else if (generator) lines.push(`    needs: ["${prefix}${generator}"]`);
