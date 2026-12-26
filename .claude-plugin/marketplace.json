@@ -1,0 +1,5 @@
+{
+  "name": "runless",
+  "owner": { "name": "yuriassuncx" },
+  "plugins": [{ "name": "runless", "source": "./", "description": "Runs only the checks your change needs" }]
+}

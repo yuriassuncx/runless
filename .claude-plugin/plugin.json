@@ -1,0 +1,7 @@
+{
+  "name": "runless",
+  "version": "0.1.0",
+  "description": "Runs only the checks your change needs",
+  "license": "MIT",
+  "skills": "./skills/"
+}

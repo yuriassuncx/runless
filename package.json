@@ -7,7 +7,7 @@
   "bin": {
     "runless": "dist/cli.js"
   },
-  "files": ["dist", "README.md", "LICENSE"],
+  "files": ["dist", "skills", ".claude-plugin", "README.md", "LICENSE"],
   "engines": {
     "node": ">=20"
   },
