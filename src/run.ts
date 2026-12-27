@@ -227,9 +227,10 @@ export async function execute(plan: Plan, config: Config, onStart: (step: Step) 
 const ANSI = /\x1b\[[0-9;]*[A-Za-z]/g;
 const TAIL_LINES = 60;
 const MESSAGE_LINES = 25;
-const MAX_FAILURES = 20;
+/** A stack line inside a dependency or the runtime: the reader cannot fix anything there. */
+const FOREIGN_FRAME = /^\s+at .*(?:[\\/]node_modules[\\/]|\bnode:|\(<anonymous>\)$)/;
 const clip = (text: string, lines: number, from: "start" | "end") => {
-  const all = text.replace(ANSI, "").trimEnd().split(/\r?\n/);
+  const all = text.replace(ANSI, "").trimEnd().split(/\r?\n/).filter((line) => !FOREIGN_FRAME.test(line));
   return (from === "start" ? all.slice(0, lines) : all.slice(-lines)).join("\n");
 };
 
@@ -263,7 +264,9 @@ function runStep(root: string, step: Step): Promise<{ status: "passed" | "failed
       const text = output.replace(ANSI, "");
       const found = task.runner === "go" ? readGo(text) : task.runner === "bun" ? readJunit(report, text) : readReport(report, cwd);
       rmSync(dir, { recursive: true, force: true });
-      const failures = ok ? undefined : found?.failures.length ? found.failures.slice(0, MAX_FAILURES) : [{ message: clip(output, TAIL_LINES, "end") }];
+      const failures = ok ? undefined : found?.failures.length ? found.failures : [{ message: clip(output, TAIL_LINES, "end") }];
+      // Paths from the folder of the task are shorter, and an agent can open them.
+      for (const f of failures ?? []) f.message = f.message.replaceAll(cwd + sep, "").replaceAll(`${cwd.split(sep).join("/")}/`, "");
       resolve({ status: ok ? "passed" : "failed", ms: Date.now() - start, ran: found?.files ?? (tests.length || undefined), total: selection?.total || found?.files, failures });
     };
     child.on("error", (error) => {

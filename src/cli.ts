@@ -61,7 +61,7 @@ async function main(): Promise<number> {
     const planMs = Date.now() - start;
     const results = await execute(plan, config, (s) => say(`... ${s.task.name}: ${s.reason}`));
     const failed = results.some((r) => r.status === "failed" || r.status === "blocked");
-    if (values.json) console.log(JSON.stringify({ status: failed ? "failed" : "passed", ms: Date.now() - start, planMs, tasks: results }, null, 2));
+    if (values.json) console.log(JSON.stringify({ status: failed ? "failed" : "passed", ms: Date.now() - start, planMs, tasks: results.map(shorten) }, null, 2));
     else console.log(resultText(results, Date.now() - start));
     return failed ? 1 : 0;
   }
@@ -89,13 +89,20 @@ const planText = (plan: Plan) =>
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 
+const MAX_FAILURES = 20;
+/** One bad change can break hundreds of tests: show the first ones, and say how many there are. */
+const shorten = (r: Result) =>
+  (r.failures?.length ?? 0) > MAX_FAILURES ? { ...r, failures: r.failures!.slice(0, MAX_FAILURES), moreFailures: r.failures!.length - MAX_FAILURES } : r;
+
 function resultText(results: Result[], ms: number): string {
   const lines = results.map((r) => {
     const count = r.ran && r.total ? ` ${r.ran}/${r.total}` : "";
     return `${r.status.padEnd(8)}${r.task}${count}${r.ms ? ` ${seconds(r.ms)}` : `: ${r.reason}`}`;
   });
-  for (const r of results)
+  for (const r of results.map(shorten)) {
     for (const f of r.failures ?? []) lines.push("", `${r.task}${f.file ? ` > ${f.file}` : ""}${f.test ? ` > ${f.test}` : ""}`, f.message);
+    if ("moreFailures" in r) lines.push("", `${r.task}: ${r.moreFailures} more failures`);
+  }
   return [...lines, "", `Total ${seconds(ms)}`].join("\n");
 }
 

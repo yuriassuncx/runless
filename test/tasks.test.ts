@@ -132,3 +132,18 @@ test("args takes flags only", () => {
   write("runless.yml", "tasks:\n  t:\n    runner: jest\n    args: [src]\n");
   expect(() => plan()).toThrow('put files and folders in "paths"');
 });
+
+test("the output has the first 20 failures without foreign stack lines, and every failed file runs again", () => {
+  for (let i = 0; i < 25; i++) write(`src/f${i}.test.js`, 'test("f", () => expect(require("./a")).toBe(1));');
+  commit();
+  git(root, "branch", "-f", "main");
+  write("src/a.js", "module.exports = 2;");
+  const { test } = check().tasks;
+  expect(test.failures).toHaveLength(20);
+  expect(test.moreFailures).toBeGreaterThanOrEqual(5);
+  expect(test.failures[0].message).toContain("Received: 2");
+  expect(test.failures[0].message).toMatch(/^ +at .*\(src.f\d+\.test\.js:\d+/m);
+  expect(test.failures[0].message).not.toMatch(/node_modules|node:|\(<anonymous>\)/);
+  write("src/a.js", "module.exports = 1;");
+  expect(plan().test.tests.filter((t: string) => /f\d+/.test(t))).toHaveLength(25);
+});
