@@ -4,6 +4,10 @@
   "description": "Runs only the checks your change needs. Local, for any stack, made for coding agents.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yuriassuncx/runless.git"
+  },
   "bin": {
     "runless": "dist/cli.js"
   },

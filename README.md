@@ -15,6 +15,8 @@ passed  test 12/310 8.2s
 ## Use it
 
 ```
+npm install -g runless
+
 runless init      # writes runless.yml from your scripts, workflows and Go modules
 runless plan      # what would run, and why. Runs nothing
 runless check     # runs it
@@ -81,7 +83,7 @@ A result is stored only when the task passed and no file changed while it ran. T
 
 `skills/runless/SKILL.md` teaches the loop to an agent: check, fix, check again, and say what ran.
 
-- **Claude Code:** this repository is a plugin. `/plugin marketplace add <path or repository>`, then `/plugin install runless@runless`.
+- **Claude Code:** this repository is a plugin. `/plugin marketplace add yuriassuncx/runless`, then `/plugin install runless@runless`.
 - **Codex:** copy `skills/runless` to `.agents/skills/` in your repository.
 
 ## Requirements
