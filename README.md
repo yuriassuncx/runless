@@ -72,7 +72,7 @@ Exit codes: `0` everything passed, `1` a check failed, `2` runless itself could 
 
 | Stack | What runs after a change |
 |---|---|
-| Jest, Vitest 3 or later, Bun, Go | Only the tests that the change can reach |
+| Jest 27 or later, Vitest 3 or later, Bun, Go | Only the tests that the change can reach |
 | Any other command: pytest, cargo, tsc, a linter, a build | The whole command, or nothing when no file that it reads changed |
 
 ## Configuration
@@ -150,12 +150,16 @@ A CI machine starts without earlier results, so there the gain comes from the se
 1. runless takes the git tree id of your files as they are now, with the uncommitted ones. Your index does not change.
 2. It compares that tree with the trees where the task already passed, and with the point where your branch left the base. It uses the nearest one.
 3. A task that reads none of the changed files is skipped.
-4. For a test runner, it asks the runner which tests reach the changed files. Bun has no such question, so runless follows the imports with Bun's own scanner and resolver.
+4. For a test runner, it follows the imports from the tests to the changed files, as the runner itself resolves them.
 5. It adds the tests that read files or start processes, because imports do not show what those depend on, and the tests that failed last time.
 
 Every test runs when one of these changed: a lockfile, a `package.json`, a runner config, a test setup file or something that it imports. The same happens when a source file was deleted, and when anything goes wrong during the selection.
 
 When the source of a generated file changed, runless generates the file first. Then it picks the tests that reach it.
+
+The tests that the change reaches run first. When one of them fails, the slower ones that only might be affected wait until it passes, so a failure comes in seconds.
+
+The import graph is kept between runs. While files are only edited, not added or deleted, the next `check` does not ask the runner for it again. This gives the same tests, because an edited file is itself a change to look up.
 
 A result is stored only when the task passed and no file changed while it ran. Results stay in the `.git` folder, and the worktrees of a repository share them.
 

@@ -81,3 +81,19 @@ test("an edit that keeps the size and the date of a file is seen", () => {
   touch("src/a.js");
   expect(plan().test.tests).toEqual(["src/a.test.js", "src/reader.test.js"]);
 });
+
+test("the tests that the change reaches run first, and the others wait while one fails", () => {
+  write("src/reader.test.js", 'test("reads", () => expect(require("fs").readFileSync("data/list.json", "utf8")).toContain("2"));');
+  for (let i = 0; i < 9; i++) write(`src/reader${i}.test.js`, 'require("fs"); test("r", () => {});');
+  commit();
+  git(root, "branch", "-f", "main");
+  write("src/a.js", "module.exports = 0;");
+  const first = check().tasks.test;
+  expect(first).toMatchObject({ status: "failed", ran: 1, waiting: 10 });
+  expect(first.failures).toHaveLength(1);
+  write("src/a.js", "module.exports = 1; // fixed");
+  const second = check().tasks.test; // now the ones that waited run, and one fails
+  expect(second).toMatchObject({ status: "failed", ran: 11, total: 14 });
+  expect(second.failures).toEqual([expect.objectContaining({ file: "src/reader.test.js" })]);
+  expect(plan().test.tests).toHaveLength(11);
+});

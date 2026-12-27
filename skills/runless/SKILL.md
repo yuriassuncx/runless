@@ -12,7 +12,7 @@ description: Use after changing code in a repository that has a runless.yml, in 
 1. Run `runless check --json` from the repository. If the command is not found, use `npx --no-install runless check --json`. If that fails too, ask the user to install runless.
 2. Read the exit code:
    - `0`: every check that the change needs passed. Go on.
-   - `1`: a check failed. `tasks[].failures` has the test, the file and the message, and `moreFailures` counts the ones left out. Fix the cause and run the same command again. runless remembers what failed and what passed, so do not pick tests yourself.
+   - `1`: a check failed. `tasks[].failures` has the test, the file and the message, and `moreFailures` counts the ones left out. `waiting` counts the tests that did not run yet because these failed: they run in a later `check`. Fix the cause and run the same command again. runless remembers what failed and what passed, so do not pick tests yourself.
    - `2`: runless did not work. Read the message on stderr. If you cannot fix it, run the project's own commands and tell the user.
 3. A task with the status `blocked` did not run, because a task that it needs failed.
 
