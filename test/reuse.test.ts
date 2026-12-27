@@ -1,5 +1,5 @@
 import { expect, test, setDefaultTimeout } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { check, cli, commit, git, linkModules, made, plan, root, useRepo, write } from "./repo.ts";
@@ -68,4 +68,16 @@ test("files edited during the run are not recorded as passed", () => {
   write("edit.js", 'require("fs").writeFileSync("src/a.js", String(Math.random()))');
   expect(check().tasks.t.status).toBe("passed");
   expect(plan().t.action).toBe("full");
+});
+
+test("an edit that keeps the size and the date of a file is seen", () => {
+  git(root, "config", "core.trustctime", "false");
+  const second = Math.floor(Date.now() / 1000) - 60;
+  const touch = (path: string) => utimesSync(join(root, path), second, second);
+  touch("src/a.js");
+  git(root, "add", "-A"); // the index now has the date of the file
+  touch(".git/index");
+  write("src/a.js", "module.exports = 'A';");
+  touch("src/a.js");
+  expect(plan().test.tests).toEqual(["src/a.test.js", "src/reader.test.js"]);
 });

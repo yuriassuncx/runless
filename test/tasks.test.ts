@@ -103,8 +103,9 @@ test("init writes a config that loads, and does not overwrite it", () => {
   rmSync(join(root, "runless.yml"));
   write("package.json", '{"name":"x","scripts":{"test":"jest","generate":"node g.js","typecheck":"tsc","dev":"vite"},"jest":{"transform":{}}}');
   git(root, "add", "-A");
+  write("web/package.json", '{"scripts":{"lint":"x"}}'); // git does not track it yet
   expect(spawnSync("node", [CLI, "init"], { cwd: root }).status).toBe(0);
-  expect(Object.keys(plan())).toEqual(["generate", "test", "typecheck"]);
+  expect(Object.keys(plan())).toEqual(["generate", "test", "typecheck", "web:lint"]);
   expect(readFileSync(join(root, "runless.yml"), "utf8")).toContain("runner: jest");
   expect(spawnSync("node", [CLI, "init"], { cwd: root }).status).toBe(2);
 });

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { matcher } from "./glob.ts";
@@ -51,7 +51,13 @@ export function snapshot({ root, index }: Repo): string {
   const dir = mkdtempSync(join(tmpdir(), "runless-"));
   try {
     const copy = join(dir, "index");
-    if (existsSync(index)) copyFileSync(index, copy);
+    if (existsSync(index)) {
+      copyFileSync(index, copy);
+      // git reads a file again when it is not older than the index. A copy with a new date hides
+      // an edit that kept the size of the file, made in the second in which the index was written.
+      const written = Math.floor(statSync(index).mtimeMs / 1000);
+      utimesSync(copy, written, written);
+    }
     const env = { GIT_INDEX_FILE: copy };
     git(root, ["add", "-A"], { env });
     return git(root, ["write-tree"], { env }).trim();

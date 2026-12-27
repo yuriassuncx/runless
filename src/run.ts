@@ -292,7 +292,7 @@ function readReport(file: string, cwd: string): { files: number; failures: Failu
   return { files: data.testResults?.length ?? 0, failures };
 }
 
-/** Bun's JUnit report. It leaves out a file that breaks while it loads, which only the output shows. */
+/** Bun's JUnit report. Before Bun 1.5 it leaves out a file that breaks while it loads, which only the output shows. */
 export function readJunit(file: string, output: string): { files: number; failures: Failure[] } | undefined {
   if (!existsSync(file)) return undefined;
   const decode = (text: string) =>
@@ -302,12 +302,15 @@ export function readJunit(file: string, output: string): { files: number; failur
   const xml = readFileSync(file, "utf8");
   const path = (text: string) => decode(text).replaceAll("\\", "/");
   const failures: Failure[] = [];
+  const reported = new Set<string>();
   for (const [, name, source, body] of xml.matchAll(/<testcase name="([^"]*)"[^>]*? file="([^"]*)"[^>]*(?<!\/)>([\s\S]*?)<\/testcase>/g)) {
     const failure = /<(?:failure|error)[^>]*>([\s\S]*?)<\/(?:failure|error)>|<(?:failure|error)[^>]*?(?: message="([^"]*)")?[^>]*\/>/.exec(body!);
-    if (failure) failures.push({ test: decode(name!), file: path(source!), message: clip(decode(failure[1] ?? failure[2] ?? ""), MESSAGE_LINES, "start") });
+    const unhandled = name === "(unhandled error)";
+    if (unhandled) reported.add(path(source!));
+    if (failure) failures.push({ test: unhandled ? undefined : decode(name!), file: path(source!), message: clip(decode(failure[1] ?? failure[2] ?? ""), MESSAGE_LINES, "start") });
   }
   for (const [, source, message] of output.matchAll(/^(\S.*\.[cm]?[jt]sx?):\r?\n\s*# Unhandled error[^\n]*\n([\s\S]*?)(?=\n-{10,}\r?\n\r?\n|$(?![\s\S]))/gm))
-    failures.push({ file: path(source!), message: clip(message!, MESSAGE_LINES, "start") });
+    if (!reported.has(path(source!))) failures.push({ file: path(source!), message: clip(message!, MESSAGE_LINES, "start") });
   return { files: new Set([...xml.matchAll(/<testsuite [^>]*?file="([^"]*)"/g)].map((m) => m[1])).size, failures };
 }
 

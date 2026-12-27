@@ -119,7 +119,7 @@ const GENERATOR = /^(generate|codegen)$/;
 
 /** Writes a first runless.yml from the package scripts, the workflows and the Go modules of the repository. */
 export function detect(root: string): string {
-  const files = git(root, ["ls-files", "-z"]).split("\0");
+  const files = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).split("\0").sort();
   const has = (name: string) => files.includes(name);
   const pm = has("bun.lock") || has("bun.lockb") ? "bun" : has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : "npm";
   const workflows = files
