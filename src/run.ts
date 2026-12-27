@@ -309,7 +309,8 @@ export function readJunit(file: string, output: string): { files: number; failur
     if (unhandled) reported.add(path(source!));
     if (failure) failures.push({ test: unhandled ? undefined : decode(name!), file: path(source!), message: clip(decode(failure[1] ?? failure[2] ?? ""), MESSAGE_LINES, "start") });
   }
-  for (const [, source, message] of output.matchAll(/^(\S.*\.[cm]?[jt]sx?):\r?\n\s*# Unhandled error[^\n]*\n([\s\S]*?)(?=\n-{10,}\r?\n\r?\n|$(?![\s\S]))/gm))
+  // In GitHub Actions the name of the file starts with "::group::".
+  for (const [, source, message] of output.matchAll(/^(?:::group::)?(\S.*\.[cm]?[jt]sx?):\r?\n\s*# Unhandled error[^\n]*\n([\s\S]*?)(?=\n-{10,}\r?\n\r?\n|$(?![\s\S]))/gm))
     if (!reported.has(path(source!))) failures.push({ file: path(source!), message: clip(message!, MESSAGE_LINES, "start") });
   return { files: new Set([...xml.matchAll(/<testsuite [^>]*?file="([^"]*)"/g)].map((m) => m[1])).size, failures };
 }
