@@ -101,6 +101,7 @@ function resultText(results: Result[], ms: number): string {
   });
   for (const r of results.map(shorten)) {
     for (const f of r.failures ?? []) lines.push("", `${r.task}${f.file ? ` > ${f.file}` : ""}${f.test ? ` > ${f.test}` : ""}`, f.message);
+    if (r.waiting) lines.push("", `${r.task}: ${r.waiting} more tests wait until these pass`);
     if ("moreFailures" in r) lines.push("", `${r.task}: ${r.moreFailures} more failures`);
   }
   return [...lines, "", `Total ${seconds(ms)}`].join("\n");

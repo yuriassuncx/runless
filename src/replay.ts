@@ -1,6 +1,6 @@
 import type { Config } from "./config.ts";
 import { git, loadDiffs } from "./git.ts";
-import { changesOf, select } from "./select.ts";
+import { changesOf, type SavedGraph, select } from "./select.ts";
 
 /**
  * What each of the last commits would have run. It reads the imports of the files on disk, not of each old commit,
@@ -13,11 +13,13 @@ export async function replay(root: string, config: Config, count: number) {
   const tasks = [];
   for (const task of config.tasks) {
     const runs = [];
+    let graph: SavedGraph | undefined; // one for all the commits
     for (const [commit, tree, from] of commits) {
       if (!changesOf(root, task, from, tree)?.length) runs.push({ commit, share: 0 });
       else if (!task.runner) runs.push({ commit, share: 1 });
       else {
-        const s = await select({ root, task, from, to: tree, lastFailed: [] });
+        const s = await select({ root, task, from, to: tree, lastFailed: [], saved: graph && { ...graph, tree } });
+        graph ??= s.built;
         runs.push(s.tests ? { commit, share: s.total ? s.tests.length / s.total : 0, tests: s.tests.length } : { commit, share: 1, reason: s.reason });
       }
     }

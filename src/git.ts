@@ -3,12 +3,15 @@ import { copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync, statSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { matcher } from "./glob.ts";
+import { run } from "./runners.ts";
 
 // Starting git costs about 100 ms on Windows, so this file asks for many things in one call and remembers the answers.
 
 export interface Change {
   path: string; // from the repository root, forward slashes
   deleted: boolean;
+  /** Only the content is new: the file was there before, and it still is. */
+  edited: boolean;
 }
 
 export function git(cwd: string, args: string[], options: { env?: Record<string, string>; input?: string } = {}): string {
@@ -102,7 +105,7 @@ export function loadDiffs(root: string, pairs: [from: string, to: string][]) {
     }
     const status = out.indexOf("\0", at);
     const end = out.indexOf("\0", status + 1);
-    changes.push({ path: out.slice(status + 1, end), deleted: out.slice(at, status) === "D" });
+    changes.push({ path: out.slice(status + 1, end), deleted: out.slice(at, status) === "D", edited: out.slice(at, status) === "M" });
     at = end + 1;
   }
 }
@@ -136,24 +139,27 @@ const inFolder = (folder: string, extensions: string[]) => extensions.map((ext) 
 
 /** Files of a tree, inside a folder, whose content matches the pattern (extended regex). */
 export const grepTree = (root: string, tree: string, pattern: string, folder: string, extensions: string[]) =>
-  grep(root, tree, pattern, inFolder(folder, extensions));
-
-/** Which of these files of a tree match the pattern. */
-export const grepFiles = (root: string, tree: string, pattern: string, paths: string[]) =>
-  grep(root, tree, pattern, paths.map((path) => `:(top,literal)${path}`));
+  grep(root, grepArgs(tree, pattern, inFolder(folder, extensions))).then((out) => paths(tree, out));
 
 /** Each text that matches the pattern, with its file. */
 export const grepTexts = (root: string, tree: string, pattern: string, folder: string, extensions: string[]) =>
-  grep(root, tree, pattern, inFolder(folder, extensions), "-ozE", "\n").map((line) => line.split("\0") as [path: string, text: string]);
+  grep(root, grepArgs(tree, pattern, inFolder(folder, extensions), "-ozE")).then((out) => paths(tree, out, "\n").map((line) => line.split("\0") as [path: string, text: string]));
 
-function grep(root: string, tree: string, pattern: string, specs: string[], flags = "-lzE", end = "\0"): string[] {
+/** Which of these files of a tree match the pattern. */
+export function grepFiles(root: string, tree: string, pattern: string, files: string[]): string[] {
   try {
-    return git(root, ["grep", "--no-color", "--no-line-number", "--no-column", flags, "-e", pattern, tree, "--", ...specs])
-      .split(end)
-      .filter(Boolean)
-      .map((line) => line.slice(tree.length + 1));
+    return paths(tree, git(root, grepArgs(tree, pattern, files.map((path) => `:(top,literal)${path}`))));
   } catch (error) {
     if ((error as { status?: number }).status === 1) return []; // no match
     throw error;
   }
 }
+
+const grepArgs = (tree: string, pattern: string, specs: string[], flags = "-lzE") =>
+  ["grep", "--no-color", "--no-line-number", "--no-column", flags, "-e", pattern, tree, "--", ...specs];
+const paths = (tree: string, out: string, end = "\0") => out.split(end).filter(Boolean).map((line) => line.slice(tree.length + 1));
+const grep = (root: string, args: string[]) =>
+  run(root, "git", args).catch((error: { code?: unknown }) => {
+    if (error.code === 1) return ""; // no match
+    throw error;
+  });

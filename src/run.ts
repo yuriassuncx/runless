@@ -6,7 +6,7 @@ import { join, relative, sep } from "node:path";
 import { type Config, order, type Task } from "./config.ts";
 import { baseTree, loadDiffs, removeDir, type Repo, snapshot } from "./git.ts";
 import { binOf, bunOf } from "./runners.ts";
-import { changesOf, generatedHash, type Selection, select } from "./select.ts";
+import { changesOf, generatedHash, type SavedGraph, type Selection, select } from "./select.ts";
 
 /** full: every test ran for this tree or its ancestors. assumed: some were skipped because the base is trusted. */
 type Proof = "full" | "assumed";
@@ -50,6 +50,8 @@ export interface Result {
   total?: number;
   ms: number;
   failures?: Failure[];
+  /** Chosen tests that did not run, because the ones that the change reaches failed. */
+  waiting?: number;
 }
 
 const KEEP_GREEN = 20;
@@ -75,15 +77,19 @@ function stateFile({ root, state }: Repo, task: Task): string {
   return join(state, `${hash.digest("hex").slice(0, 24)}.json`);
 }
 
-function readState(file: string): State {
+function readJson<T>(file: string): T | undefined {
   try {
     return JSON.parse(readFileSync(file, "utf8"));
   } catch {
-    return { green: [], failed: [] };
+    return undefined;
   }
 }
+const readState = (file: string) => readJson<State>(file) ?? { green: [], failed: [] };
 
-function writeState(file: string, state: State) {
+/** In its own file, because it is large and only a selection needs it. */
+const graphFile = (file: string) => file.replace(/json$/, "graph.json");
+
+function writeState(file: string, state: State | SavedGraph) {
   mkdirSync(join(file, ".."), { recursive: true });
   const temp = `${file}.${process.pid}`;
   writeFileSync(temp, JSON.stringify(state));
@@ -123,7 +129,7 @@ export async function makePlan(repo: Repo, config: Config, options: Options = {}
       const generators = await Promise.all(task.generators.map((g) => plans.get(g.name)!));
       return generators.find((g) => g.action !== "skip" && !(options.preview && g.task.outputs!.every((o) => existsSync(join(root, o)))))?.task.name;
     };
-    plans.set(task.name, planTask(root, task, states[i]!, tree, base, options.all ?? false, willRun));
+    plans.set(task.name, planTask(repo, task, states[i]!, tree, base, options.all ?? false, willRun));
   });
   const steps = await Promise.all(plans.values());
 
@@ -136,7 +142,8 @@ export async function makePlan(repo: Repo, config: Config, options: Options = {}
   return { repo, tree, base: base?.ref, steps };
 }
 
-async function planTask(root: string, task: Task, state: State, tree: string, base: { ref: string; tree: string } | undefined, all: boolean, generatorToRun: () => Promise<string | undefined>): Promise<Step> {
+async function planTask(repo: Repo, task: Task, state: State, tree: string, base: { ref: string; tree: string } | undefined, all: boolean, generatorToRun: () => Promise<string | undefined>): Promise<Step> {
+  const { root } = repo;
   if (!task.cache) return { task, action: "full", reason: "cache: false", proof: "full" };
 
   if (task.outputs) {
@@ -163,7 +170,7 @@ async function planTask(root: string, task: Task, state: State, tree: string, ba
 
   const nearest = references.reduce((a, b) => (b.changes.length < a.changes.length ? b : a));
   const selected = async (): Promise<Step> => {
-    const selection = await select({ root, task, from: nearest.tree, to: tree, lastFailed: state.failed, generated: nearest.generated });
+    const selection = await select({ root, task, from: nearest.tree, to: tree, lastFailed: state.failed, generated: nearest.generated, saved: readJson<SavedGraph>(graphFile(stateFile(repo, task))) });
     if (!selection.tests) return { task, action: "full", reason: selection.reason, selection, proof: "full" };
     if (!selection.tests.length) return { task, action: "skip", reason: "no test reaches the change", selection, proof: nearest.proof };
     return { task, action: "partial", reason: selection.reason, selection, proof: nearest.proof };
@@ -190,7 +197,7 @@ export async function execute(plan: Plan, config: Config, onStart: (step: Step) 
     if (step.later) Object.assign(step, await step.later(), { later: undefined });
     if (step.action === "skip") return settle(step, { status: "skipped", ms: 0, ran: 0, total: step.selection?.total });
     onStart(step);
-    const outcome = await runStep(plan.repo.root, step);
+    const outcome = await runInOrder(plan.repo.root, step);
     settle(step, outcome);
     if (outcome.status === "passed") passed.push(step);
   };
@@ -214,6 +221,7 @@ export async function execute(plan: Plan, config: Config, onStart: (step: Step) 
   for (const step of plan.steps) {
     const result = results.get(step.task.name)!;
     const file = stateFile(plan.repo, step.task);
+    if (stable && step.selection?.built) writeState(graphFile(file), step.selection.built);
     if (result.status === "failed") {
       const failed = [...new Set((result.failures ?? []).flatMap((f) => f.file ?? []))];
       writeState(file, { ...readState(file), failed });
@@ -242,8 +250,23 @@ const clip = (text: string, lines: number, from: "start" | "end") => {
   return (from === "start" ? all.slice(0, lines) : all.slice(-lines)).join("\n");
 };
 
-function runStep(root: string, step: Step): Promise<{ status: "passed" | "failed"; ms: number; ran?: number; total?: number; failures?: Failure[] }> {
-  const { task, selection } = step;
+type Outcome = Omit<Result, "task" | "reason" | "status"> & { status: "passed" | "failed" };
+
+/** Fewer than this do not pay for a second start of the runner, which takes one to three seconds. */
+const WORTH_WAITING = 10;
+
+/** First the tests that the change reaches: a failure there comes in seconds, and the other tests can wait for the fix. */
+async function runInOrder(root: string, step: Step): Promise<Outcome> {
+  const { tests = [], first = [] } = step.selection ?? {};
+  if (!first.length || tests.length - first.length < WORTH_WAITING) return runStep(root, step.task, step.selection);
+  const one = await runStep(root, step.task, { ...step.selection!, tests: first });
+  const others = tests.filter((t) => !first.includes(t));
+  if (one.status === "failed") return { ...one, waiting: others.length };
+  const two = await runStep(root, step.task, { ...step.selection!, tests: others });
+  return { ...two, ms: one.ms + two.ms, ran: (one.ran ?? 0) + (two.ran ?? 0) };
+}
+
+function runStep(root: string, task: Task, selection?: Selection): Promise<Outcome> {
   const cwd = join(root, task.cwd);
   const start = Date.now();
   const dir = mkdtempSync(join(tmpdir(), "runless-"));
@@ -281,7 +304,7 @@ function runStep(root: string, step: Step): Promise<{ status: "passed" | "failed
       const failures = ok ? undefined : found?.failures.length ? found.failures : [{ message: clip(output, TAIL_LINES, "end") }];
       // Paths from the folder of the task are shorter, and an agent can open them.
       for (const f of failures ?? []) f.message = f.message.replaceAll(cwd + sep, "").replaceAll(`${cwd.split(sep).join("/")}/`, "");
-      resolve({ status: ok ? "passed" : "failed", ms: Date.now() - start, ran: found?.files ?? (tests.length || undefined), total: selection?.total || found?.files, failures });
+      resolve({ status: ok ? "passed" : "failed", ms: Date.now() - start, ran: found?.files || tests.length || undefined, total: selection?.total || found?.files, failures });
     };
     child.on("error", (error) => {
       output += String(error);
@@ -316,13 +339,12 @@ function readReport(file: string, cwd: string): { files: number; failures: Failu
 }
 
 /** Bun's JUnit report. Before Bun 1.5 it leaves out a file that breaks while it loads, which only the output shows. */
-export function readJunit(file: string, output: string): { files: number; failures: Failure[] } | undefined {
-  if (!existsSync(file)) return undefined;
+export function readJunit(file: string, output: string): { files: number; failures: Failure[] } {
   const decode = (text: string) =>
     text.replace(/&(?:#(\d+)|(lt|gt|quot|apos|amp));/g, (_, code, name) =>
       code ? String.fromCodePoint(Number(code)) : { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" }[name as "lt"],
     );
-  const xml = readFileSync(file, "utf8");
+  const xml = existsSync(file) ? readFileSync(file, "utf8") : ""; // there is none when no file could load
   const path = (text: string) => decode(text).replaceAll("\\", "/");
   const failures: Failure[] = [];
   const reported = new Set<string>();
