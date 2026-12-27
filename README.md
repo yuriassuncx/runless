@@ -31,7 +31,7 @@ Received: "49: a "
 
 ## Install
 
-You need Git 2.31 or later and Node 20 or later, also in a project that does not use JavaScript. runless is not on npm yet, so build it from the source with [Bun](https://bun.sh):
+runless works on Windows, macOS and Linux, on x64 and ARM. You need Git 2.25 or later and Node 20.12 or later, also in a project that does not use JavaScript. runless is not on npm yet, so build it from the source with [Bun](https://bun.sh):
 
 ```sh
 git clone https://github.com/yuriassuncx/runless
@@ -99,7 +99,9 @@ tasks:
     inputs: ["services/api/**"]
 ```
 
-Only `run` or `runner` is necessary. A task without `inputs` depends on the whole repository, which is always safe.
+Only `run` or `runner` is necessary. A task without `inputs` depends on the whole repository, which is always safe. In a list of files, a folder means everything in it.
+
+A `run` command starts in `sh` on macOS and Linux, and in `cmd.exe` on Windows. A command such as `npm run lint` works in both.
 
 | Key | Meaning |
 |---|---|
@@ -161,6 +163,8 @@ A result is stored only when the task passed and no file changed while it ran. R
 
 - **It trusts the base.** If the base is already broken, `check` does not tell you. `check --all` trusts nothing: every test must have passed in full with these exact files.
 - **The outside world.** A test that depends on the date, a network or a database can break without any change in your files. Run the whole suite on a schedule or on your main branch.
+- **Submodules.** A new commit in a submodule runs every test. An edit in it that has no commit yet is not seen.
+- **Yarn Plug'n'Play.** The Jest and Vitest runners need a `node_modules` folder. Without it, use `run`.
 - **Hidden links.** A test that a change reaches only through a computed path, a plugin or a service is not in an import graph. List it in `always`.
 
 ## Development

@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -29,24 +29,40 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun run test
-  oldest-node:
+  alpine:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    container: node:24-alpine
+    timeout-minutes: 20
     steps:
+      - run: apk add --no-cache git go && npm install -g bun
+      - uses: actions/checkout@v7
+      - run: bun install --frozen-lockfile
+      - run: bun run test
+  oldest:
+    name: Node 20.12 and git 2.25
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    timeout-minutes: 10
+    steps:
+      - run: apt-get update && apt-get install -y git curl unzip ca-certificates
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile && bun run build
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 20.12.0
       - name: Install as the README says, and use it in a new repository
+        shell: bash
         run: |
+          git --version && node --version
           npm link
           mkdir "$RUNNER_TEMP/demo" && cd "$RUNNER_TEMP/demo"
-          git init -qb main
+          git init -q && git checkout -qb main
           echo '{"scripts":{"test":"node -e 0"}}' > package.json
           runless init
           git add -A
           git -c user.name=t -c user.email=t@example.com commit -qm first
           runless check --all
           runless check --all | grep "already passed"
+          git checkout -qb work && mkdir src && cd src && echo 1 > a.js
+          runless plan | grep "src/a.js changed"

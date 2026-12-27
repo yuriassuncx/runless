@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { matcher } from "./glob.ts";
@@ -12,15 +12,23 @@ export interface Change {
 }
 
 export function git(cwd: string, args: string[], options: { env?: Record<string, string>; input?: string } = {}): string {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    env: { ...process.env, ...options.env },
-    input: options.input ?? "",
-    maxBuffer: 256 * 1024 * 1024,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+  try {
+    return execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      env: { ...process.env, ...options.env },
+      input: options.input ?? "",
+      maxBuffer: 256 * 1024 * 1024,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT" && existsSync(cwd)) throw new Error("git was not found: install it, or add it to PATH");
+    throw error;
+  }
 }
+
+/** On Windows an antivirus can hold a new file for a moment. */
+export const removeDir = (dir: string) => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 
 const tryGit = (cwd: string, args: string[]) => {
   try {
@@ -38,9 +46,11 @@ export interface Repo {
 }
 
 export function openRepo(cwd: string): Repo {
-  const out = git(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-path", "index", "--git-common-dir"]);
-  const [root, index, common] = out.trim().split(/\r?\n/).map((p) => resolve(p)) as [string, string, string];
-  return { root, index, state: join(common, "runless") };
+  const out = git(cwd, ["rev-parse", "--show-toplevel", "--git-path", "index", "--git-common-dir"]);
+  const [top, index, common] = out.trim().split(/\r?\n/).map((p) => resolve(cwd, p)) as [string, string, string];
+  // The runners answer with real paths. A network drive keeps its letter: cmd.exe cannot start in \\server\share.
+  const real = realpathSync.native(top);
+  return { root: real.startsWith("\\\\") ? top : real, index, state: join(common, "runless") };
 }
 
 /**
@@ -59,10 +69,11 @@ export function snapshot({ root, index }: Repo): string {
       utimesSync(copy, written, written);
     }
     const env = { GIT_INDEX_FILE: copy };
-    git(root, ["add", "-A"], { env });
+    // With these, a setting of the user cannot make git refuse a file.
+    git(root, ["-c", "core.safecrlf=false", "-c", "core.longpaths=true", "add", "-A"], { env });
     return git(root, ["write-tree"], { env }).trim();
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeDir(dir);
   }
 }
 
@@ -121,18 +132,24 @@ export function baseTree(root: string, base?: string): { ref: string; tree: stri
 export const treeFiles = (root: string, tree: string, folder: string) =>
   git(root, ["ls-tree", "-r", "-z", "--name-only", folder === "." ? tree : `${tree}:${folder}`]).split("\0").filter(Boolean);
 
+const inFolder = (folder: string, extensions: string[]) => extensions.map((ext) => `:(top,glob)${folder === "." ? "" : `${folder}/`}**/*${ext}`);
+
 /** Files of a tree, inside a folder, whose content matches the pattern (extended regex). */
 export const grepTree = (root: string, tree: string, pattern: string, folder: string, extensions: string[]) =>
-  grep(root, tree, pattern, extensions.map((ext) => `:(top,glob)${folder === "." ? "" : `${folder}/`}**/*${ext}`));
+  grep(root, tree, pattern, inFolder(folder, extensions));
 
 /** Which of these files of a tree match the pattern. */
 export const grepFiles = (root: string, tree: string, pattern: string, paths: string[]) =>
   grep(root, tree, pattern, paths.map((path) => `:(top,literal)${path}`));
 
-function grep(root: string, tree: string, pattern: string, specs: string[]): string[] {
+/** Each text that matches the pattern, with its file. */
+export const grepTexts = (root: string, tree: string, pattern: string, folder: string, extensions: string[]) =>
+  grep(root, tree, pattern, inFolder(folder, extensions), "-ozE", "\n").map((line) => line.split("\0") as [path: string, text: string]);
+
+function grep(root: string, tree: string, pattern: string, specs: string[], flags = "-lzE", end = "\0"): string[] {
   try {
-    return git(root, ["grep", "-lzE", "-e", pattern, tree, "--", ...specs])
-      .split("\0")
+    return git(root, ["grep", "--no-color", "--no-line-number", "--no-column", flags, "-e", pattern, tree, "--", ...specs])
+      .split(end)
       .filter(Boolean)
       .map((line) => line.slice(tree.length + 1));
   } catch (error) {

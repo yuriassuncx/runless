@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, posix, relative } from "node:path";
 import type { Task } from "./config.ts";
-import { type Change, diff, grepFiles, grepTree, treeFiles } from "./git.ts";
+import { type Change, diff, grepFiles, grepTexts, grepTree, treeFiles } from "./git.ts";
 import { matcher } from "./glob.ts";
 import { LOOKUPS, run, slash, tooLong } from "./runners.ts";
 
@@ -73,6 +73,8 @@ export async function select(input: SelectInput): Promise<Selection> {
   if (forced?.length) return { total: 0, reason: `${forced[0]!.path} can affect every test` };
   try {
     const changes = [...(diff(root, from, to, task.inputs) ?? [])];
+    const module = changes.find((c) => statSync(join(root, c.path), { throwIfNoEntry: false })?.isDirectory());
+    if (module) return { total: 0, reason: `${module.path} is another repository, such as a submodule` };
     // git does not see the generated files. When a source of theirs changed, all of them count as changed,
     // unless they came out the same.
     const same = input.generated !== undefined && input.generated === generatedHash(root, task);
@@ -105,6 +107,21 @@ export function generatedHash(root: string, task: Task): string | undefined {
   return hash.digest("hex");
 }
 
+/**
+ * Where the disk ignores capital letters, as on Windows and macOS, "./Foo" also finds foo.ts, but no runner
+ * relates the two. Gives the files with such an import, from the root.
+ */
+function otherCase(root: string, tree: string, cwd: string, tracked: string[]): string[] {
+  if (!existsSync(join(root, ".GIT"))) return [];
+  const names = new Set<string>();
+  for (const file of tracked)
+    for (const part of file.split("/")) for (let end = part.length; end > 0; end = part.lastIndexOf(".", end - 1)) names.add(part.slice(0, end));
+  const lower = new Set([...names].map((n) => n.toLowerCase()));
+  const wrong = (part: string) => !names.has(part) && lower.has(part.toLowerCase());
+  const imports = grepTexts(root, tree, "['\"]([.][.]?|[@~#])/[^'\"]*['\"]", cwd, CODE);
+  return [...new Set(imports.filter(([, text]) => text.slice(1, -1).replace(CODE_FILE, "").split("/").some(wrong)).map(([file]) => file))];
+}
+
 async function selectJs({ root, task, to, lastFailed }: SelectInput, changes: Change[]): Promise<Selection> {
   const cwd = join(root, task.cwd);
   const local = (path: string) => (task.cwd === "." ? path : path.slice(task.cwd.length + 1));
@@ -123,12 +140,13 @@ async function selectJs({ root, task, to, lastFailed }: SelectInput, changes: Ch
   if (tooLong(names)) return { total: 0, reason: "too many files changed" };
   const snapshots = files.filter((f) => f.endsWith(".snap")).map((f) => posix.join(posix.dirname(f), "..", posix.basename(f, ".snap")));
   const changed = [...new Set([...files, ...snapshots, ...(names.length ? grep(names.join("|")) : [])])];
+  const tracked = treeFiles(root, to, task.cwd);
   const { all, reached, reading, setup } = await LOOKUPS[task.runner as keyof typeof LOOKUPS]({
     cwd,
     task,
-    tracked: treeFiles(root, to, task.cwd),
+    tracked,
     changed: changed.filter((f) => !f.endsWith(".snap")),
-    readers: grep(READS_FILES),
+    readers: [...new Set([...grep(READS_FILES), ...otherCase(root, to, task.cwd, tracked).map(local)])],
   });
   if (setup) return { total: all.length, reason: "the change is part of the test setup, or of what it imports" };
 
