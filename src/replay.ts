@@ -7,7 +7,7 @@ import { changesOf, select } from "./select.ts";
  * so the numbers are an estimate: good to decide if runless is worth it, not to prove a selection right.
  */
 export async function replay(root: string, config: Config, count: number) {
-  const log = git(root, ["log", `-${count + 1}`, "--first-parent", "--format=%h %T"]).trim().split("\n").map((l) => l.split(" ") as [string, string]);
+  const log = git(root, ["log", `-${count + 1}`, "--first-parent", "--no-show-signature", "--format=%h %T"]).trim().split("\n").map((l) => l.split(" ") as [string, string]);
   const commits = log.slice(0, -1).map(([commit, tree], i) => [commit, tree, log[i + 1]![1]] as const); // each one with the tree before it
   loadDiffs(root, commits.map(([, tree, before]) => [before, tree]));
   const tasks = [];

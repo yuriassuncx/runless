@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Task } from "./config.ts";
 
@@ -29,13 +29,25 @@ export const tooLong = (args: string[]) => args.reduce((n, a) => n + a.length + 
 
 /** The bin script of a package, found from cwd as Node does, to start it without a shell. */
 export function binOf(cwd: string, name: string): string {
-  const file = createRequire(join(cwd, "noop.js")).resolve(`${name}/package.json`);
+  let file: string;
+  try {
+    file = createRequire(join(cwd, "noop.js")).resolve(`${name}/package.json`);
+  } catch {
+    throw new Error(`${name} is not installed for ${cwd}: install the dependencies of the project first`);
+  }
   const bin = JSON.parse(readFileSync(file, "utf8")).bin;
   return join(dirname(file), typeof bin === "string" ? bin : bin[name]);
 }
 
+/** Bun from PATH, or else the one of the project. On Windows npm installs a "bun.cmd", which starts only in a shell: take the program behind it. */
+export function bunOf(cwd: string): string {
+  const names = process.platform === "win32" ? ["bun.exe", "node_modules/bun/bin/bun.exe", "../bun/bin/bun.exe"] : ["bun"];
+  const inPath = (process.env.PATH ?? "").split(delimiter).filter(Boolean).flatMap((dir) => names.map((name) => join(dir, name)));
+  return inPath.find((file) => statSync(file, { throwIfNoEntry: false })?.isFile()) ?? binOf(cwd, "bun");
+}
+
 export async function run(cwd: string, command: string, args: string[], input = ""): Promise<string> {
-  const running = promisify(execFile)(command, args, { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  const running = promisify(execFile)(command, args, { cwd, env: { ...process.env, PWD: cwd }, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
   running.child.stdin!.on("error", () => {}); // it ended without reading: its exit code says why
   running.child.stdin!.end(input);
   return (await running).stdout;
@@ -168,5 +180,5 @@ answer({ all, reached: all.filter((f) => reached.has(f)), reading: all.filter((f
 export const LOOKUPS = {
   jest,
   vitest: (q: Question) => ask(process.execPath, ["--input-type=module", "-e", VITEST], q),
-  bun: (q: Question) => ask("bun", ["-e", BUN], q),
+  bun: (q: Question) => ask(bunOf(q.cwd), ["-e", BUN], q),
 };

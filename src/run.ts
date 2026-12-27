@@ -4,8 +4,8 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renam
 import { availableParallelism, tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { type Config, order, type Task } from "./config.ts";
-import { baseTree, loadDiffs, type Repo, snapshot } from "./git.ts";
-import { binOf } from "./runners.ts";
+import { baseTree, loadDiffs, removeDir, type Repo, snapshot } from "./git.ts";
+import { binOf, bunOf } from "./runners.ts";
 import { changesOf, generatedHash, type Selection, select } from "./select.ts";
 
 /** full: every test ran for this tree or its ancestors. assumed: some were skipped because the base is trusted. */
@@ -87,7 +87,15 @@ function writeState(file: string, state: State) {
   mkdirSync(join(file, ".."), { recursive: true });
   const temp = `${file}.${process.pid}`;
   writeFileSync(temp, JSON.stringify(state));
-  renameSync(temp, file); // two agents can write at the same time; the last one wins and both files are whole
+  // Two agents can write at the same time: the last one wins and both files are whole.
+  // Windows refuses the change while another program reads the file. A lost result only costs a new run.
+  for (let i = 0; i < 10; i++)
+    try {
+      return renameSync(temp, file);
+    } catch {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  rmSync(temp, { force: true });
 }
 
 export async function makePlan(repo: Repo, config: Config, options: Options = {}): Promise<Plan> {
@@ -248,22 +256,28 @@ function runStep(root: string, step: Step): Promise<{ status: "passed" | "failed
   else if (task.runner === "go") command = ["go", ["test", ...task.args, ...(only.length ? only : ["./..."])]];
   else if (task.runner === "vitest") command = [process.execPath, [binOf(cwd, "vitest"), "run", ...task.args, "--reporter=json", `--outputFile=${report}`, ...only]];
   else if (task.runner === "bun")
-    command = ["bun", ["test", ...task.args, "--reporter=junit", `--reporter-outfile=${report}`, ...(tests.length ? tests.map((t) => `./${t}`) : task.paths)]];
+    command = [bunOf(cwd), ["test", ...task.args, "--reporter=junit", `--reporter-outfile=${report}`, ...(tests.length ? tests.map((t) => `./${t}`) : task.paths)]];
 
   return new Promise((resolve) => {
+    const env = { ...process.env, PWD: cwd }; // Go believes PWD, which can have a link in it
     const child = command
-      ? spawn(command[0], command[1], { cwd, stdio: ["ignore", "pipe", "pipe"] })
-      : spawn(task.run!, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"] });
+      ? spawn(command[0], command[1], { cwd, env, stdio: ["ignore", "pipe", "pipe"] })
+      : spawn(task.run!, { cwd, env, shell: true, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
-    const keep = (chunk: Buffer) => {
+    child.stdout!.setEncoding("utf8"); // a character can come in two chunks
+    child.stderr!.setEncoding("utf8");
+    const keep = (chunk: string) => {
       output = (output + chunk).slice(-200_000);
     };
     child.stdout!.on("data", keep);
     child.stderr!.on("data", keep);
+    let finished = false;
     const finish = (ok: boolean) => {
+      if (finished) return;
+      finished = true;
       const text = output.replace(ANSI, "");
       const found = task.runner === "go" ? readGo(text) : task.runner === "bun" ? readJunit(report, text) : readReport(report, cwd);
-      rmSync(dir, { recursive: true, force: true });
+      removeDir(dir);
       const failures = ok ? undefined : found?.failures.length ? found.failures : [{ message: clip(output, TAIL_LINES, "end") }];
       // Paths from the folder of the task are shorter, and an agent can open them.
       for (const f of failures ?? []) f.message = f.message.replaceAll(cwd + sep, "").replaceAll(`${cwd.split(sep).join("/")}/`, "");
@@ -274,6 +288,15 @@ function runStep(root: string, step: Step): Promise<{ status: "passed" | "failed
       finish(false);
     });
     child.on("close", (code) => finish(code === 0));
+    // A daemon that the command left behind can keep the output open for ever.
+    child.on("exit", (code) => {
+      setTimeout(() => {
+        if (finished) return;
+        finish(code === 0);
+        child.stdout!.destroy();
+        child.stderr!.destroy();
+      }, 3000).unref();
+    });
   });
 }
 
